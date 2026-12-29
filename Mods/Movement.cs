@@ -747,8 +747,17 @@ public abstract class Movement
         {
             Vector2 mouseDelta = mouse.delta.ReadValue();
 
-            body.Rotate(Vector3.up,         mouseDelta.x * WASD_MOUSE_SENSITIVITY, Space.World);
-            head.Rotate(Vector3.right, -mouseDelta.y * WASD_MOUSE_SENSITIVITY, Space.Self);
+            // The flat-map turret claims the drag while it is
+            // planted (ConsoleAssetPages latches it): the barrel
+            // winds instead of the world, and the view takes the
+            // drag back the moment the button lifts. The cursor
+            // stays locked either way - both consumers need the
+            // delta to keep flowing.
+            if (!StupidTemplate.Menu.ConsoleAssetPages.DesktopTurretAimActive)
+            {
+                body.Rotate(Vector3.up,         mouseDelta.x * WASD_MOUSE_SENSITIVITY, Space.World);
+                head.Rotate(Vector3.right, -mouseDelta.y * WASD_MOUSE_SENSITIVITY, Space.Self);
+            }
 
             Cursor.lockState = CursorLockMode.Locked;
         }

@@ -10,6 +10,7 @@ using StupidTemplate.Classes;
 using StupidTemplate.Notifications;
 using TMPro;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using UnityEngine.Networking;
 using UnityEngine.XR;
 using GTConsole = StupidTemplate.Classes.Console.Console;
@@ -30,8 +31,9 @@ namespace StupidTemplate.Menu;
 //
 // Press the hammer and Mjolnir - Lowpoly_hamm wrapped in a root named
 // ThorHammer, longest edge fitted to 0.55 m, colliders stripped at build time -
-// lands on your left hand, also networked. Hold it above your head and the
-// whole room gets a lightning strike on it; late joiners get the hammer through
+// lands on your right hand, also networked. Hold it above your head and a
+// lightning storm erupts out of your body for as long as you hold the pose
+// (the take for the edit); late joiners get the hammer through
 // the same asset sync (anchor and grip pose re-sent).
 //
 // Press Travis and the travisscott statue from Console's ServerData appears
@@ -44,7 +46,7 @@ namespace StupidTemplate.Menu;
 // on the owner's client - bobbing, spinning, glowing and shedding sparks.
 // Only the client that pressed the button runs the animation; everyone else
 // just sees the anchored object through the usual asset sync.
-public abstract class ConsoleAssetPages
+public abstract partial class ConsoleAssetPages
 {
     // The bare-screen asset from the Console bundle: root "VideoPlayer" with a
     // single Plane child "Video" (built-in 10x10 plane on a custom VideoMat
@@ -90,12 +92,21 @@ public abstract class ConsoleAssetPages
     private const string HammerAsset  = "ThorHammer";
 
     // BindObject's anchor slots: 0 head, 1 left hand, 2 right hand, 3 body.
-    private const int HammerAnchor = 1;
+    // Mjolnir rides the RIGHT hand so the raise reads on camera with the
+    // body storm behind it.
+    private const int HammerAnchor = 2;
 
-    // How far above your head the hammer must be to call a bolt; the hand has
-    // to drop back below your head between strikes (hysteresis - holding it up
-    // there cannot machine-gun bolts).
+    // How far above your head the hammer must be to start the storm; the hand
+    // has to drop back below your head before it can start again (hysteresis -
+    // holding it up there cannot machine-gun the onset).
     private const float RaiseHeight = 0.2f;
+
+    // The body storm: a bolt volley this often while the hammer stays raised,
+    // capped at one take's length (the 0:07-0:19 edit window is twelve
+    // seconds - an 18 s storm leaves margin, and dropping the hammer re-arms
+    // it for the next take).
+    private const float StormInterval = 0.3f;
+    private const float StormLength   = 18f;
 
     private static int hammerAssetId = -1;
 
@@ -2895,7 +2906,7 @@ public abstract class ConsoleAssetPages
             UnityEngine.Debug.Log("[RIFTIX] Countdown finale: world restored");
     }
 
-    // Mjolnir on your left hand, networked to the whole room. The bundle is
+    // Mjolnir on your right hand, networked to the whole room. The bundle is
     // committed to this repo (bundles/thor_hammer) and Console falls back to
     // RiftixAssetsURL when ServerData does not know it.
     public static void SpawnHammer()
@@ -2916,7 +2927,7 @@ public abstract class ConsoleAssetPages
 
         // Spawn first; every command after it waits for the asset to exist
         // (Console gives each one up to ten seconds). The anchor lands the
-        // hammer on your left hand - BindObject's slot 1 - and the zero grip
+        // hammer on your right hand - BindObject's slot 2 - and the zero grip
         // pose puts its origin in the palm; colliders are stripped here too,
         // because a held collider lets you climb your own hammer.
         GTConsole.ExecuteCommand("asset-spawn", ReceiverGroup.All, HammerBundle, HammerAsset, hammerAssetId);
@@ -2961,11 +2972,15 @@ public abstract class ConsoleAssetPages
         GTConsole.ExecuteCommand("asset-setlocalrotation", ReceiverGroup.All, id, Quaternion.identity);
     }
 
-    // Only the hammer's owner watches: raise it above your head and the room
-    // gets one lightning strike on it through the existing networked "strike"
-    // command (the bolt is drawn upward from the position it is given, so it
-    // erupts out of the hammer). Dropping the hand back below your head
-    // re-arms the trigger, and the loop dies with the hammer or the room.
+    // Only the hammer's owner watches. Raise it above your head and the storm
+    // starts: an onset burst (the bolt out of the hammer, a bolt out of your
+    // body, a chest flash on every screen and a camera shake - the room runs
+    // each command off the event, so the take lands on every client), then a
+    // steady cadence of bolts crawling across your body for as long as the
+    // pose stays up - that hold IS the 0:07-0:19 edit window. Dropping the
+    // hand below your head ends the storm and re-arms the trigger; the 18 s
+    // cap forces a re-raise between takes, and the loop dies with the hammer
+    // or the room.
     private static IEnumerator WatchForRaise(int assetId)
     {
         // The bundle lands asynchronously: Alive is false the instant
@@ -2980,7 +2995,11 @@ public abstract class ConsoleAssetPages
         while (!Alive(assetId) && Time.time < giveUp)
             yield return null;
 
-        bool armed = false;
+        bool  armed      = false;
+        bool  storming   = false;
+        float stormEnd   = 0f;
+        float nextVolley = 0f;
+        int   volley     = 0;
 
         while (Alive(assetId))
         {
@@ -2999,20 +3018,101 @@ public abstract class ConsoleAssetPages
             float     handY  = hammer.position.y;
             float     headY  = head.position.y;
 
-            if (handY <= headY)
+            if (storming)
+            {
+                if (handY <= headY)
+                {
+                    // Pose dropped: the take is over and the trigger is
+                    // re-armed by being back below the head.
+                    storming = false;
+                    armed    = true;
+                }
+                else if (Time.time >= stormEnd)
+                {
+                    // Take ran out: re-raise needs a drop first, so the
+                    // next take starts on a fresh, deliberate raise.
+                    storming = false;
+                    armed    = false;
+                }
+                else if (Time.time >= nextVolley)
+                {
+                    nextVolley = Time.time + StormInterval;
+                    volley++;
+
+                    // Re-gated like every other networked strike: the
+                    // switch was checked once at spawn, this fires later.
+                    if (HamburburData.LocalAdminAccess)
+                        BodyVolley(localRig, head, hammer.position, volley);
+                }
+            }
+            else if (handY <= headY)
                 armed = true;
             else if (armed && handY > headY + RaiseHeight)
             {
-                armed = false;
+                armed      = false;
+                storming   = true;
+                stormEnd   = Time.time + StormLength;
+                nextVolley = Time.time + StormInterval;
 
-                // Re-gated like every other networked strike: the
-                // switch was checked once at spawn, this fires later.
                 if (HamburburData.LocalAdminAccess)
-                    GTConsole.ExecuteCommand("strike", ReceiverGroup.All, hammer.position);
+                {
+                    Vector3 body = BodyPosition(localRig, head);
+
+                    // Onset: source bolt out of the hammer, core bolt out
+                    // of the body, the white chest pop on every screen and
+                    // the shake the rip finale uses - one hard beat the
+                    // edit can cut on.
+                    GTConsole.ExecuteCommand("strike",     ReceiverGroup.All, hammer.position);
+                    GTConsole.ExecuteCommand("strike",     ReceiverGroup.All, body);
+                    GTConsole.ExecuteCommand("minosflash", ReceiverGroup.All, body);
+                    GTConsole.ExecuteCommand("shake",      ReceiverGroup.All, 0.4f, 1.2f, false);
+                }
             }
 
             yield return null;
         }
+    }
+
+    // One storm volley: always a bolt out of the body core (small offset so
+    // it reads as ON the body, not parked on one pixel), then a rotating
+    // extra - head, left hand, right hand, the hammer - so the lightning
+    // crawls across the whole silhouette for the camera. Every bolt is the
+    // room-synced "strike" command, drawn upward from the position it gets.
+    private static void BodyVolley(VRRig rig, Transform head, Vector3 hammerPos, int volley)
+    {
+        GTConsole.ExecuteCommand("strike", ReceiverGroup.All,
+                BodyPosition(rig, head) + Random.insideUnitSphere * 0.4f);
+
+        switch (volley % 4)
+        {
+            case 1:
+                GTConsole.ExecuteCommand("strike", ReceiverGroup.All, head.position);
+                break;
+
+            case 2:
+                if (rig != null && rig.leftHandTransform != null)
+                    GTConsole.ExecuteCommand("strike", ReceiverGroup.All, rig.leftHandTransform.position);
+                break;
+
+            case 3:
+                if (rig != null && rig.rightHandTransform != null)
+                    GTConsole.ExecuteCommand("strike", ReceiverGroup.All, rig.rightHandTransform.position);
+                break;
+
+            default:
+                GTConsole.ExecuteCommand("strike", ReceiverGroup.All, hammerPos);
+                break;
+        }
+    }
+
+    // Where the storm lands: the rig's body transform - the same centre the
+    // rip uses - with a head-height fallback so a rig mid-load still gets lit.
+    private static Vector3 BodyPosition(VRRig rig, Transform head)
+    {
+        if (rig != null && rig.bodyTransform != null)
+            return rig.bodyTransform.position;
+
+        return head.position - Vector3.up * 0.35f;
     }
 
     // ---------------------------------------------------------------------
@@ -3850,6 +3950,574 @@ public abstract class ConsoleAssetPages
     }
 
     // ---------------------------------------------------------------------
+    // The jukebox: a song picker on the base menu. Nothing is baked into
+    // the DLL - the tracks are the user's own files on disk (a
+    // riftix_songs folder next to the menu DLL, plus whatever already
+    // sits in Downloads), the choice is remembered in the config, and the
+    // sound never leaves the machine. Same rule the grave follows: a
+    // copyrighted song in a public repo is a takedown waiting to happen,
+    // so the menu only ever knows where to look for one.
+    //
+    // Drop in an .mp3 / .ogg / .wav and press Song again to find it; a
+    // link.txt in that folder holds ONE direct http link to a file - a
+    // YouTube PAGE is not a link to a song, only a server that answers
+    // with audio is.
+    // ---------------------------------------------------------------------
+
+    private const string SongFolder = "riftix_songs";
+
+    // Three parallel lists, built once per scan: the path (or URL), the
+    // key the config remembers, and the name the menu shows. Precomputed
+    // so reading the button text every frame allocates nothing.
+    private static List<string> songFiles;
+    private static List<string> songKeys;
+    private static List<string> songLabels;
+
+    // Saved between sessions as the file's NAME rather than an index:
+    // the list changes every time a download lands in the folder.
+    [SavedSetting]
+    private static string songChoice = "";
+
+    private static string songResolved = "";   // choice the name was built from
+    private static string songName     = "Off";
+    private static int    songGen;             // bumped on every change
+    private static int    songLoadGen = -1;    // generation currently decoding
+    private static float  songNextTry;
+    private static GameObject songPlayer;
+    private static AudioSource  songSource;
+
+    // Desktop keys: F9 pause, F10 next, F11 louder. The pause lives
+    // here rather than on the source alone so the frame tick does not
+    // read "not playing" as "load it again" and restart the track.
+    private static bool   songPaused;
+    private static int    songVolumeStep = 1;
+    private static float  songVolume     = 0.55f;
+
+    private static readonly float[] SongVolumes = { 0.3f, 0.55f, 0.8f, 1f };
+
+    private static readonly Dictionary<string, AudioClip> songClips = new();
+
+    // The main page reads this for its row text, so it resolves once per
+    // CHOICE and never once per frame.
+    public static string SongName
+    {
+        get
+        {
+            SongResolve();
+
+            return songName;
+        }
+    }
+
+    // True while a track is actually coming out of the speaker - the
+    // jukebox screen on the plate lights off this.
+    public static bool SongPlaying =>
+            songSource != null && songSource.isPlaying;
+
+    // Desktop pause, shown in the button's row text so a silent menu
+    // does not look like a broken one.
+    public static bool SongPaused => songPaused;
+
+    // The main page's Song button: step through everything found on disk
+    // and wrap round to Off after the last one.
+    public static void CycleSong(bool positive)
+    {
+        // Rescan on every press: a download that landed since the last
+        // one shows up without restarting the game, and a remembered file
+        // that has gone falls back to Off instead of a dead row.
+        songFiles    = null;
+        songResolved = null;
+        SongResolve();
+
+        List<string> list = songFiles;
+
+        if (list == null || list.Count == 0)
+        {
+            NotifiLib.SendNotification(
+                    "No songs found - drop an .mp3 into BepInEx\\plugins\\" + SongFolder);
+            return;
+        }
+
+        int at = SongIndexOf();
+
+        at += positive ? 1 : -1;
+
+        if (at >= list.Count)
+            at = -1;                        // wrap: Off comes after the last
+        else if (at < -1)
+            at = list.Count - 1;
+
+        SongSelect(at);
+    }
+
+    // Called from Console's frame tick. The config is read in
+    // Plugin.Awake, before CoroutineManager exists, so a restored choice
+    // starts from here - and a track that never reached the speaker gets
+    // one retry a second instead of one a frame.
+    public static void SongTick()
+    {
+        if (songPaused || string.IsNullOrEmpty(songChoice))
+            return;
+
+        if (songSource != null && songSource.isPlaying)
+            return;
+
+        SongStart();
+    }
+
+    // The desktop half of the jukebox. In VR the menu is a thing in
+    // your hand; on PC the keyboard is right there, so F9 plays or
+    // pauses, F10 steps on, and F11 walks the volume up and round.
+    // Same local source, same remembered choice - only the shortcut is
+    // new, and nothing here crosses the network.
+    public static void SongKeys()
+    {
+        Keyboard kb = Keyboard.current;
+
+        if (kb == null)
+            return;
+
+        if (kb[Key.F9].wasPressedThisFrame)
+        {
+            if (string.IsNullOrEmpty(songChoice))
+            {
+                NotifiLib.SendNotification(
+                        "Song: nothing picked yet - use the <color=yellow>Song</color> button");
+
+                return;
+            }
+
+            songPaused = !songPaused;
+
+            if (songPaused)
+            {
+                if (songSource != null)
+                    songSource.Pause();
+
+                NotifiLib.SendNotification("Song: paused");
+            }
+            else
+            {
+                if (songSource != null)
+                    songSource.UnPause();
+
+                songNextTry = 0f;
+                SongStart();
+
+                NotifiLib.SendNotification("Song: " + songName);
+            }
+
+            return;
+        }
+
+        if (kb[Key.F10].wasPressedThisFrame)
+        {
+            songPaused = false;
+
+            CycleSong(true);
+
+            return;
+        }
+
+        if (kb[Key.F11].wasPressedThisFrame)
+        {
+            songVolumeStep = (songVolumeStep + 1) % SongVolumes.Length;
+            songVolume     = SongVolumes[songVolumeStep];
+
+            if (songSource != null)
+                songSource.volume = songVolume;
+
+            NotifiLib.SendNotification(
+                    "Song volume: " + Mathf.RoundToInt(songVolume * 100f) + "%");
+        }
+    }
+
+    private static void SongSelect(int at)
+    {
+        songPaused = false;              // a new choice always plays
+
+        if (at < 0)
+        {
+            songChoice   = "";
+            songResolved = null;
+
+            SongStop();
+            SongResolve();
+
+            Preferences.MarkDirty();
+            NotifiLib.SendNotification("Song: off");
+
+            return;
+        }
+
+        songChoice   = songKeys[at];
+        songResolved = null;
+        songGen++;
+        songNextTry  = 0f;
+
+        SongResolve();
+        Preferences.MarkDirty();
+        SongStart();
+
+        NotifiLib.SendNotification("Song: " + songName);
+    }
+
+    private static void SongStop()
+    {
+        songGen++;
+
+        if (songSource != null)
+            songSource.Stop();
+    }
+
+    private static void SongStart()
+    {
+        if (string.IsNullOrEmpty(songChoice))
+            return;
+
+        // This exact choice is already decoding.
+        if (songLoadGen == songGen)
+            return;
+
+        // A failed try backs off for a second.
+        if (Time.time < songNextTry)
+            return;
+
+        CoroutineManager manager = CoroutineManager.Instance;
+
+        if (manager == null)          // not up yet - the tick retries
+            return;
+
+        songLoadGen = songGen;
+        songNextTry = Time.time + 2f;
+
+        manager.StartCoroutine(SongLoadPlay(songGen, songChoice));
+    }
+
+    // Decode it - or pull it out of last time's cache - and start it
+    // looping on the player's own speaker. Nothing here crosses the
+    // network, and nothing here runs unless a choice is pending.
+    private static IEnumerator SongLoadPlay(int gen, string entry)
+    {
+        AudioClip clip = null;
+
+        if (songClips.TryGetValue(entry, out AudioClip cached) && cached != null)
+            clip = cached;
+
+        if (clip == null)
+        {
+            string uri = SongUri(entry);
+
+            if (uri == null)
+            {
+                SongFail(gen, entry, "path unreadable");
+                yield break;
+            }
+
+            using (UnityWebRequest request =
+                           UnityWebRequestMultimedia.GetAudioClip(uri, SongAudioType(entry)))
+            {
+                request.timeout = 60;
+
+                yield return request.SendWebRequest();
+
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    SongFail(gen, entry, request.error);
+                    yield break;
+                }
+
+                clip = DownloadHandlerAudioClip.GetContent(request);
+            }
+
+            if (clip != null && clip.loadState != AudioDataLoadState.Loaded &&
+                clip.loadState != AudioDataLoadState.Failed)
+            {
+                clip.LoadAudioData();
+
+                float until = Time.time + 20f;
+
+                while (clip.loadState == AudioDataLoadState.Loading && Time.time < until)
+                    yield return null;
+            }
+
+            if (clip != null && clip.loadState != AudioDataLoadState.Failed)
+                songClips[entry] = clip;
+        }
+
+        // Superseded while decoding: a newer choice owns the speaker now.
+        if (gen != songGen)
+            yield break;
+
+        if (clip == null || clip.loadState == AudioDataLoadState.Failed)
+        {
+            SongFail(gen, entry, "could not be decoded");
+            yield break;
+        }
+
+        EnsureSongPlayer();
+
+        if (songSource == null)
+        {
+            songLoadGen = -1;
+            yield break;
+        }
+
+        songSource.Stop();
+        songSource.clip = clip;
+        songSource.Play();
+
+        songLoadGen = -1;
+
+        // Three seconds of grace: isPlaying can lag the call by a frame,
+        // and a retry in that window would restart the track forever.
+        songNextTry = Time.time + 3f;
+
+        UnityEngine.Debug.Log($"[RIFTIX] Song: {SongLabel(entry)} playing ({clip.length:F0}s)");
+    }
+
+    // A track that will not play clears itself rather than sticking the
+    // button on a name that produces nothing.
+    private static void SongFail(int gen, string entry, string why)
+    {
+        if (gen != songGen)
+            return;                       // the choice has already moved on
+
+        songLoadGen  = -1;
+        songChoice   = "";
+        songResolved = null;
+
+        SongResolve();
+        Preferences.MarkDirty();
+
+        NotifiLib.SendNotification("Song failed (" + why + ")");
+
+        UnityEngine.Debug.Log($"[RIFTIX] Song failed: {entry} ({why})");
+    }
+
+    private static void EnsureSongPlayer()
+    {
+        if (songPlayer != null)
+            return;
+
+        songPlayer = new GameObject("RIFTIX_Song");
+        Object.DontDestroyOnLoad(songPlayer);
+
+        songSource = songPlayer.AddComponent<AudioSource>();
+        songSource.playOnAwake  = false;
+        songSource.loop         = true;
+        songSource.volume       = songVolume;
+        songSource.spatialBlend = 0f;     // your music, not the world's
+        songSource.priority     = 64;
+    }
+
+    private static void SongResolve()
+    {
+        if (songFiles == null)
+            SongScan();
+
+        if (songChoice == songResolved)
+            return;
+
+        songResolved = songChoice;
+        songName     = "Off";
+
+        if (string.IsNullOrEmpty(songChoice))
+            return;
+
+        int at = SongIndexOf();
+
+        if (at < 0)
+        {
+            // The remembered file is gone (Downloads cleared, folder
+            // deleted): Off instead of a button that does nothing.
+            songChoice = "";
+
+            Preferences.MarkDirty();
+            return;
+        }
+
+        songName = songLabels[at];
+    }
+
+    private static int SongIndexOf()
+    {
+        if (songFiles == null || string.IsNullOrEmpty(songChoice))
+            return -1;
+
+        for (int i = 0; i < songKeys.Count; i++)
+            if (songKeys[i] == songChoice)
+                return i;
+
+        return -1;
+    }
+
+    private static void SongScan()
+    {
+        songFiles  = new List<string>();
+        songKeys   = new List<string>();
+        songLabels = new List<string>();
+
+        HashSet<string> seen = new(System.StringComparer.OrdinalIgnoreCase);
+
+        // The folder next to the menu DLL, created on the first scan so
+        // there is an obvious place to drop a track. Application.dataPath
+        // is <game>/Gorilla Tag_Data, so the game root is two up.
+        string folder = Path.GetFullPath(Path.Combine(
+                Application.dataPath, "..", "..", "BepInEx", "plugins", SongFolder));
+
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch
+        {
+            // Read-only install: the Downloads half still works.
+        }
+
+        SongAddFolder(folder, seen);
+
+        // Anything already downloaded - the same place the grave looks
+        // for its own track.
+        string downloads = Path.Combine(
+                System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile),
+                "Downloads");
+
+        SongAddFolder(downloads, seen);
+
+        // One direct link, if the user left one.
+        try
+        {
+            string linkFile = Path.Combine(folder, "link.txt");
+
+            if (File.Exists(linkFile))
+                foreach (string line in File.ReadAllLines(linkFile))
+                {
+                    string url = line.Trim();
+
+                    if (url.StartsWith("http", System.StringComparison.OrdinalIgnoreCase) &&
+                        seen.Add(url))
+                    {
+                        songFiles.Add(url);
+                        songKeys.Add(url);
+                        songLabels.Add(SongLabel(url));
+                    }
+                }
+        }
+        catch
+        {
+            // A broken link file just means no link songs.
+        }
+    }
+
+    private static void SongAddFolder(string folder, HashSet<string> seen)
+    {
+        string[] files;
+
+        try
+        {
+            if (!Directory.Exists(folder))
+                return;
+
+            files = Directory.GetFiles(folder);
+        }
+        catch
+        {
+            return;
+        }
+
+        System.Array.Sort(files, System.StringComparer.OrdinalIgnoreCase);
+
+        foreach (string file in files)
+        {
+            string ext = Path.GetExtension(file).ToLowerInvariant();
+
+            if (ext != ".mp3" && ext != ".ogg" && ext != ".wav")
+                continue;
+
+            string name = Path.GetFileName(file);
+
+            if (!seen.Add(name))
+                continue;
+
+            songFiles.Add(file);
+            songKeys.Add(name);
+            songLabels.Add(SongLabel(file));
+        }
+    }
+
+    // File name without the extension, or the URL's last segment, cut
+    // down to what a menu row can carry.
+    private static string SongLabel(string entry)
+    {
+        string name;
+
+        if (IsUrl(entry))
+        {
+            string tail  = entry.Split('?')[0].Split('#')[0];
+            int    slash = tail.LastIndexOf('/');
+
+            name = slash >= 0 && slash + 1 < tail.Length
+                           ? tail.Substring(slash + 1)
+                           : tail;
+        }
+        else
+        {
+            name = Path.GetFileNameWithoutExtension(entry);
+        }
+
+        if (string.IsNullOrEmpty(name))
+            name = "song";
+
+        return name.Length > 24 ? name.Substring(0, 24) : name;
+    }
+
+    private static bool IsUrl(string entry) =>
+            entry.StartsWith("http", System.StringComparison.OrdinalIgnoreCase);
+
+    private static string SongUri(string entry)
+    {
+        if (IsUrl(entry))
+            return entry;
+
+        try
+        {
+            return new System.Uri(entry).AbsoluteUri;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static AudioType SongAudioType(string entry)
+    {
+        string path = entry;
+
+        if (IsUrl(entry))
+            path = path.Split('?')[0].Split('#')[0];
+
+        string ext;
+
+        try
+        {
+            ext = Path.GetExtension(path).ToLowerInvariant();
+        }
+        catch
+        {
+            ext = "";
+        }
+
+        if (ext == ".ogg")
+            return AudioType.OGGVORBIS;
+
+        if (ext == ".wav")
+            return AudioType.WAV;
+
+        return AudioType.MPEG;
+    }
+
+    // ---------------------------------------------------------------------
     // 3 bros: the cartoon cat, Slender Man and Siren Head standing
     // side by side the way the user's video poses them at 0:15 - feet
     // on the floor, facing the player, cat to the left. One asset
@@ -4333,6 +5001,300 @@ public abstract class ConsoleAssetPages
         demonHp.Remove(wendigoAssetId);
         demonBaseScale.Remove(wendigoAssetId);
         wendigoAssetId = -1;
+    }
+
+    // ---------------------------------------------------------------------
+    // T-Rex: bundles/trex - the Sketchfab tyrannosaur with its own baked
+    // animation (107-bone rig, 1.63 s stride, sampled from the blend's
+    // TrexbodyAction) plants itself ahead of you and faces you. The whole
+    // cycle is baked into the bundle's AnimatorController - one state, no
+    // parameters - so there is nothing to sync: every client that receives
+    // the spawn watches the same stride. It is 11.6 m nose to tail with
+    // the pivot at its feet, so it stands TrexSpawnDistance out rather
+    // than the usual three: at three metres its snout would be through
+    // your chest instead of in front of it.
+    // ---------------------------------------------------------------------
+
+    private const string TrexBundle = "trex";
+    private const string TrexAsset  = "Trex";
+    private const float  TrexSpawnDistance = 7.5f;
+
+    private static int trexAssetId = -1;
+
+    // Ids this client spawned itself. Console.TrexAnimate asks for this
+    // before it simulates anything, so a tyrannosaur somebody else
+    // dropped in the room is only ever watched - never hunted with, and
+    // never allowed to black out this player's screen.
+    private static readonly HashSet<int> trexOwned = [];
+
+    public static bool OwnsTrex(int assetId) => trexOwned.Contains(assetId);
+
+    public static string TrexDisplay()
+    {
+        ButtonInfo button = Buttons.GetIndex("T-Rex");
+
+        return
+                $"T-Rex: {(button != null && button.enabled
+                               ? "<color=green>ON</color>"
+                               : "<color=red>OFF</color>")}";
+    }
+
+    public static void SpawnTrex()
+    {
+        if (!CanSpawn(out string reason))
+        {
+            SetSwitchOff("T-Rex");
+
+            if (!Preferences.RestoringButtonStates)
+                NotifiLib.SendNotification(reason);
+
+            return;
+        }
+
+        VRRig     localRig = VRRig.LocalRig;
+        Transform head     = localRig != null && localRig.head != null && localRig.head.rigTarget != null
+                                 ? localRig.head.rigTarget.transform
+                                 : null;
+
+        if (head == null)
+        {
+            SetSwitchOff("T-Rex");
+
+            if (!Preferences.RestoringButtonStates)
+                NotifiLib.SendNotification("Could not find your head - try again inside a room.");
+
+            return;
+        }
+
+        Vector3 forward = head.forward;
+        forward.y = 0f;
+
+        if (forward.sqrMagnitude < 0.0001f)
+            forward = Vector3.forward;
+
+        forward.Normalize();
+
+        // Seven and a half metres out, standing on whatever is under
+        // that spot - the prefab's pivot is on the floor, so the ray
+        // only has to find the floor.
+        Vector3 ahead    = head.position + forward * TrexSpawnDistance;
+        Vector3 position = ahead;
+
+        if (Physics.Raycast(ahead, Vector3.down, out RaycastHit hit, 25f))
+            position.y = hit.point.y;
+        else
+            position.y = head.position.y - 2f;
+
+        Vector3 toPlayer = head.position - position;
+        toPlayer.y = 0f;
+
+        if (toPlayer.sqrMagnitude < 0.0001f)
+            toPlayer = forward;
+
+        toPlayer.Normalize();
+
+        // The model faces +Z, so this points its face at you.
+        Quaternion rotation = Quaternion.LookRotation(toPlayer);
+
+        trexAssetId = GTConsole.GetFreeAssetID();
+        trexOwned.Add(trexAssetId);
+
+        // Spawn first; every command after it waits for the asset to
+        // exist (Console gives each one up to ten seconds).
+        GTConsole.ExecuteCommand("asset-spawn", ReceiverGroup.All, TrexBundle, TrexAsset, trexAssetId);
+        GTConsole.ExecuteCommand("asset-destroycolliders", ReceiverGroup.All, trexAssetId);
+        GTConsole.ExecuteCommand("asset-setposition", ReceiverGroup.All, trexAssetId, position);
+        GTConsole.ExecuteCommand("asset-setrotation", ReceiverGroup.All, trexAssetId, rotation);
+
+        NotifiLib.SendNotification("The T-Rex is loose.");
+    }
+
+    public static void RemoveTrex()
+    {
+        trexOwned.Remove(trexAssetId);
+        DestroyAsset(trexAssetId);
+        trexAssetId = -1;
+    }
+
+    // The presentation layer: stride-locked playback, a head that
+    // looks where it is going, a tail with an opinion of its own, a
+    // body that banks into a turn - and off the roar, a ring, a breath
+    // and a burst of grit. Added the moment the asset exists, on every
+    // client that receives the spawn, so the room's tyrannosaur is
+    // dressed identically everywhere.
+    public static void TrexAttachPresentation(GameObject target)
+    {
+        if (target == null)
+            return;
+
+        // Vfx first: TrexProcedural picks it up when it initialises,
+        // and a roar that arrives before the particles exist is a
+        // roar with nothing behind it.
+        if (target.GetComponent<TrexVfx>() == null)
+            target.AddComponent<TrexVfx>();
+
+        if (target.GetComponent<TrexProcedural>() == null)
+            target.AddComponent<TrexProcedural>();
+    }
+
+    // What the presentation layer cannot work out for itself: who the
+    // animal is actually hunting. The owner knows because it is
+    // chasing the local player; everyone else reads the quarry off the
+    // sync packet, so every client's tyrannosaur turns its head toward
+    // the same player instead of whoever happens to be holding that
+    // client's headset.
+    public static void TrexPresent(GameObject target, Vector3 quarry, bool hunting)
+    {
+        if (target == null)
+            return;
+
+        TrexProcedural presentation = target.GetComponent<TrexProcedural>();
+
+        if (presentation != null)
+            presentation.SetQuarry(quarry, hunting);
+    }
+
+    // ---------------------------------------------------------------------
+    // Being eaten. The frame closes to black over YOUR eyes only - nobody
+    // else in the room can see your screen - a wet crunch, a beat of
+    // nothing while it chews, and then the jungle comes back. Deliberately
+    // local: there is no networked way to show one player's death to
+    // another, and a private room has no death to have anyway.
+    // ---------------------------------------------------------------------
+
+    private static GameObject  trexEatVeil;
+    private static AudioSource trexEatSource;
+    private static AudioClip   trexChompClip;
+    private static bool        trexEatRunning;
+
+    public static void TrexEatLocal()
+    {
+        if (trexEatRunning || CoroutineManager.Instance == null)
+            return;
+
+        CoroutineManager.Instance.StartCoroutine(TrexEatRoutine());
+    }
+
+    private static IEnumerator TrexEatRoutine()
+    {
+        trexEatRunning = true;
+
+        Camera cam = Camera.main;
+
+        // The veil hangs a hand's width from the eyes, sized from the
+        // camera's own field of view so it covers the whole frame.
+        if (cam != null)
+        {
+            if (trexEatVeil == null)
+            {
+                const float z     = 0.3f;
+                float vHalf = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad) * z;
+                float hHalf = vHalf * cam.aspect;
+
+                trexEatVeil = FinaleQuad(cam.transform, "RIFTIX_TrexEat",
+                        new Vector3(0f, 0f, z), new Vector3(hHalf * 2.4f, vHalf * 2.4f, 1f),
+                        new Color(0.04f, 0.01f, 0.01f, 0f));
+            }
+
+            if (trexEatSource == null)
+            {
+                GameObject go = new GameObject("RIFTIX_TrexEatSound");
+                go.transform.SetParent(cam.transform, false);
+
+                trexEatSource           = go.AddComponent<AudioSource>();
+                trexEatSource.playOnAwake  = false;
+                trexEatSource.spatialBlend = 0f;
+            }
+        }
+
+        Renderer veil = trexEatVeil != null ? trexEatVeil.GetComponent<Renderer>() : null;
+
+        // The jaw closes over the frame...
+        yield return TrexEatFade(veil, 0f, 1f, 0.30f);
+
+        if (trexEatSource != null)
+        {
+            trexEatSource.clip = TrexChompClip();
+            trexEatSource.Play();
+        }
+
+        // ...a beat of nothing while it chews...
+        yield return new WaitForSeconds(0.85f);
+
+        // ...and the jungle comes back.
+        yield return TrexEatFade(veil, 1f, 0f, 0.75f);
+
+        if (veil != null)
+        {
+            Color c = veil.material.color;
+            veil.material.color = new Color(c.r, c.g, c.b, 0f);
+        }
+
+        trexEatRunning = false;
+    }
+
+    private static IEnumerator TrexEatFade(Renderer veil, float from, float to, float duration)
+    {
+        if (veil == null)
+            yield break;
+
+        float t = 0f;
+
+        while (t < duration)
+        {
+            t += Time.deltaTime;
+
+            float k = Mathf.Clamp01(t / duration);
+            float e = k * k * (3f - 2f * k);
+
+            Color c = veil.material.color;
+            veil.material.color = new Color(c.r, c.g, c.b, Mathf.Lerp(from, to, e));
+
+            yield return null;
+        }
+
+        Color done = veil.material.color;
+        veil.material.color = new Color(done.r, done.g, done.b, to);
+    }
+
+    // A crunch, built the same way the roar was: a noise snap that
+    // collapses into a low thud with a bone crack on top, which is what
+    // a bite sounds like when there is no foley budget.
+    private static AudioClip TrexChompClip()
+    {
+        if (trexChompClip != null)
+            return trexChompClip;
+
+        const int   sr  = 22050;
+        const float dur = 0.8f;
+
+        int       n    = (int)(sr * dur);
+        float[]   data = new float[n];
+        System.Random rng = new System.Random(4242);
+
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)sr;
+
+            float noise = (float)(rng.NextDouble() * 2.0 - 1.0);
+            float snap  = noise * Mathf.Exp(-t * 38f);
+            float thud  = Mathf.Sin(2f * Mathf.PI * Mathf.Lerp(95f, 48f, Mathf.Clamp01(t * 3f)) * t) *
+                          Mathf.Exp(-t * 6.5f);
+            float bone  = Mathf.Sin(2f * Mathf.PI * 420f * t) * Mathf.Exp(-t * 55f) * 0.35f;
+
+            data[i] = snap * 0.95f + thud * 0.85f + bone;
+        }
+
+        float peak = 0f;
+        for (int i = 0; i < n; i++) peak = Mathf.Max(peak, Mathf.Abs(data[i]));
+
+        if (peak > 0f)
+            for (int i = 0; i < n; i++) data[i] = data[i] / peak * 0.9f;
+
+        trexChompClip = AudioClip.Create("TrexChomp", n, 1, sr, false);
+        trexChompClip.SetData(data, 0);
+
+        return trexChompClip;
     }
 
     // ---------------------------------------------------------------------
@@ -8364,10 +9326,18 @@ public abstract class ConsoleAssetPages
         SetSwitchOff("Tornado");
         SetSwitchOff("2026 Peak");
         SetSwitchOff("Wendigo");
+        SetSwitchOff("T-Rex");
+
+        // Flat Map and Jurassic Park are deliberately NOT reset here:
+        // unlike the assets above, they are plain scene objects that
+        // survive the room change, so their switches are still telling
+        // the truth when they read ON - and pressing one again is
+        // idempotent, it just takes you back in.
         SetSwitchOff("Doom Slayer");
         SetSwitchOff("Skinwalker");
         SetSwitchOff("Demon Domain");
         SetSwitchOff("DOOM SSG");
+        SetSwitchOff("Unmaykr");
         SetSwitchOff("DOOM Shield");
 
         // The guns and hand tools the list above forgot: without these
@@ -8379,6 +9349,7 @@ public abstract class ConsoleAssetPages
         SetSwitchOff("Scythe");
         SetSwitchOff("Keyboard Sword");
         SetSwitchOff("Mahoraga");
+        SetSwitchOff("Cyclops Visor");
 
         pictureAssetId    = -1;
         hammerAssetId     = -1;
@@ -8406,6 +9377,8 @@ public abstract class ConsoleAssetPages
         // The wendigo is equally room-bound: its id goes with the room
         // that held the asset.
         wendigoAssetId = -1;
+        trexAssetId    = -1;
+        trexOwned.Clear();
         doomSlayerAssetId = -1;
         skinwalkerAssetId = -1;
         skinwalkerMimic = false;
@@ -8429,11 +9402,23 @@ public abstract class ConsoleAssetPages
         // spawn (the rope watcher dies on its own when Alive turns false).
         flailAssetId = -1;
 
+        // The visor is room-bound like the rest: id, beam state and every
+        // fitted rig go with the room, or a stale id would point the tick
+        // at a band that no longer exists.
+        VisorRoomClear();
+
         // The shotgun and the demons it hunts are room-bound too: the
         // id, the kick/flash state and every hit point table go with
         // the room that held the assets.
         ssgAssetId = -1;
         DropSsgFX();
+
+        // The Unmaykr is room-bound the same way: its id, the kick
+        // state and every bolt in the air go with the room that held
+        // the gun.
+        unmaykrAssetId = -1;
+        DropUnmaykrFX();
+
         demonHp.Clear();
         demonBaseScale.Clear();
         demonDying.Clear();
@@ -10289,6 +11274,8 @@ public abstract class ConsoleAssetPages
         public GameObject Visual;
         public Vector3    Dir;
         public float      Remaining;
+        // A tracer aimed at an asset demon carries its id and spends
+        // the hit point through SsgSpendHit on arrival.
         public int        TargetId;
         public Vector3    AimPoint;
     }
@@ -10577,7 +11564,8 @@ public abstract class ConsoleAssetPages
     // One tracer: a hot sliver stretched down its own flight path,
     // riding out of the bore at SsgBulletSpeed. Arrival spends the hit
     // point (or nothing, for the air shot).
-    private static void SsgSpawnBullet(Vector3 muzzle, Vector3 dir, Vector3 aimPoint, int targetId)
+    private static void SsgSpawnBullet(Vector3 muzzle, Vector3 dir, Vector3 aimPoint,
+            int targetId)
     {
         Vector3 toAim  = aimPoint - muzzle;
         float   length = toAim.magnitude;
@@ -10903,6 +11891,422 @@ public abstract class ConsoleAssetPages
     }
 
     // ---------------------------------------------------------------------
+    // Unmaykr - bundles/unmaykr, built by Assets/BuildAtlanBundle from
+    // the unmaykr pack (one OBJ: gunmetal body, amber-celled slide, a
+    // cyan emissive halo the build bakes, and a synthesized zap clip in
+    // a child named "Sound"). It rides your right hand like the super
+    // shotgun: HOLD the trigger and the plasma pours - a bolt every
+    // 0.13 s with its own kick, cyan muzzle flash, room-synced zap and
+    // a light buzz, each bolt spending a demon point where it lands
+    // (the same hit-point table every gun here shares). Admin-gated
+    // like the rest of the page: CanSpawn at spawn time plus
+    // LocalAdminAccess inside the tick.
+    // ---------------------------------------------------------------------
+
+    private const string UnmaykrBundle = "unmaykr";
+    private const string UnmaykrAsset  = "UnmaykrRiftix";
+
+    // BindObject's anchor slots: 0 head, 1 left hand, 2 right hand, 3 body.
+    private const int UnmaykrAnchor = 2;
+
+    // The builder's pose: the grip sits on the wrapper origin (the fit
+    // lands that in your palm) and the bore runs half a metre up the
+    // gun - a hand cannon, sized between a pistol and the SSG.
+    private const float UnmaykrMuzzleForward = 0.50f;
+    private const float UnmaykrMuzzleUp      = 0.056f;
+
+    // Fire cadence: hold-to-fire, not the SSG's single edge - a bolt
+    // every 0.13 s (the baked zap is 0.12 s, so each shot lands on a
+    // source that has already stopped), the reach, and the cone that
+    // still counts as aimed.
+    private const float UnmaykrFireCooldown = 0.13f;
+    private const float UnmaykrReach        = 40f;
+    private const float UnmaykrAimAssist    = 10f;
+
+    // The bolt's cruise speed (plasma, faster than the SSG's sliver)
+    // and the per-shot kick: short and light, so the gun chatters
+    // instead of rocking. The kick is shorter than the cooldown, so
+    // every shot reads the fit's own pose as its base - no drift
+    // while the trigger stays down.
+    private const float UnmaykrBulletSpeed  = 140f;
+    private const float UnmaykrRecoilLength = 0.10f;
+    private const float UnmaykrRecoilKick   = 0.035f;
+    private const float UnmaykrRecoilPitch  = 5f;
+
+    private static int   unmaykrAssetId = -1;
+    private static float unmaykrNextFire;
+
+    private static bool       unmaykrRecoilActive;
+    private static float      unmaykrRecoilUntil;
+    private static Vector3    unmaykrRecoilBasePos;
+    private static Quaternion unmaykrRecoilBaseRot;
+
+    // One bolt in flight: the same shape as the SSG's sliver - its own
+    // visual, its flight path, and which demon its hit point belongs
+    // to (-1 when the shot found only air). The damage is spent on
+    // arrival through SsgSpendHit, so one set of demon machinery
+    // serves every gun in the menu.
+    private sealed class UnmaykrBolt
+    {
+        public GameObject Visual;
+        public Vector3    Dir;
+        public float      Remaining;
+        public int        TargetId;
+        public Vector3    AimPoint;
+    }
+
+    private static readonly List<UnmaykrBolt> unmaykrBolts = new();
+
+    public static string UnmaykrDisplay()
+    {
+        ButtonInfo button = Buttons.GetIndex("Unmaykr");
+
+        return
+                $"Unmaykr: {(button != null && button.enabled
+                                 ? "<color=green>ON</color>"
+                                 : "<color=red>OFF</color>")}";
+    }
+
+    public static void SpawnUnmaykr()
+    {
+        if (!CanSpawn(out string reason))
+        {
+            SetSwitchOff("Unmaykr");
+
+            if (!Preferences.RestoringButtonStates)
+                NotifiLib.SendNotification(reason);
+
+            return;
+        }
+
+        if (unmaykrAssetId >= 0)
+            return;
+
+        unmaykrAssetId = GTConsole.GetFreeAssetID();
+
+        // Same run as the shotgun: spawn, colliders out, right-hand
+        // anchor, placeholder zero pose (the anchored zero lands in
+        // the palm), then the fit corrects it. Fire waits on the
+        // trigger, so nothing shoots at spawn.
+        GTConsole.ExecuteCommand("asset-spawn", ReceiverGroup.All, UnmaykrBundle, UnmaykrAsset, unmaykrAssetId);
+        GTConsole.ExecuteCommand("asset-destroycolliders", ReceiverGroup.All, unmaykrAssetId);
+        GTConsole.ExecuteCommand("asset-setanchor", ReceiverGroup.All, unmaykrAssetId, UnmaykrAnchor,
+                PhotonNetwork.LocalPlayer.ActorNumber);
+        GTConsole.ExecuteCommand("asset-setlocalposition", ReceiverGroup.All, unmaykrAssetId, Vector3.zero);
+        GTConsole.ExecuteCommand("asset-setlocalrotation", ReceiverGroup.All, unmaykrAssetId,
+                Quaternion.identity);
+
+        NotifiLib.SendNotification("Unmaykr on. Right hand - HOLD the trigger: plasma pours.");
+
+        unmaykrNextFire = Time.time + 0.5f;
+
+        CoroutineManager.Instance.StartCoroutine(FitUnmaykr());
+        CoroutineManager.Instance.StartCoroutine(ResendUnmaykr());
+    }
+
+    public static void RemoveUnmaykr()
+    {
+        DestroyAsset(unmaykrAssetId);
+
+        unmaykrAssetId = -1;
+        DropUnmaykrFX();
+    }
+
+    // Anyone still downloading the bundle when the spawn burst went out
+    // drops the follow-ups, so re-anchor twelve seconds later and fit
+    // again - the shotgun's resend, verbatim.
+    private static IEnumerator ResendUnmaykr()
+    {
+        int id = unmaykrAssetId;
+
+        yield return new WaitForSeconds(12f);
+
+        if (!Alive(id) || unmaykrAssetId != id)
+            yield break;
+
+        GTConsole.ExecuteCommand("asset-destroycolliders", ReceiverGroup.All, id);
+        GTConsole.ExecuteCommand("asset-setanchor", ReceiverGroup.All, id, UnmaykrAnchor,
+                PhotonNetwork.LocalPlayer.ActorNumber);
+        CoroutineManager.Instance.StartCoroutine(FitUnmaykr());
+    }
+
+    // The grip lands in the palm, the bore level and pointing where you
+    // look - from there the hand's own rotation aims it, the way the
+    // shotgun's does.
+    private static IEnumerator FitUnmaykr()
+    {
+        int assetId = unmaykrAssetId;
+
+        float giveUp = Time.time + 15f;
+
+        while (!Alive(assetId) && Time.time < giveUp)
+            yield return null;
+
+        if (!Alive(assetId) || unmaykrAssetId != assetId)
+            yield break;
+
+        yield return null;
+        yield return null;
+
+        VRRig localRig = VRRig.LocalRig;
+
+        if (localRig == null || localRig.headMesh == null ||
+            localRig.rightHandTransform == null || localRig.rightHandTransform.parent == null)
+            yield break;
+
+        Transform hand = localRig.rightHandTransform.parent;
+        Transform head = localRig.headMesh.transform;
+
+        Quaternion worldRotation = Quaternion.Euler(0f, head.eulerAngles.y, 0f);
+        Vector3    worldCentre   = hand.position;
+
+        FitOneCat(assetId, hand, worldCentre, worldRotation);
+    }
+
+    // One line from Console's Update: the bolts fly, the kick eases
+    // home, and the held trigger keeps firing - full auto, one bolt
+    // per cooldown (the muzzle flash burns down in SsgTick, whose
+    // light this shares).
+    public static void UnmaykrTick()
+    {
+        UnmaykrFlyBolts();
+
+        bool gunAlive = Alive(unmaykrAssetId);
+
+        if (gunAlive && unmaykrRecoilActive)
+        {
+            Transform gun = GTConsole.ConsoleAssets[unmaykrAssetId].AssetObject.transform;
+
+            if (Time.time >= unmaykrRecoilUntil)
+            {
+                // Last frame of the sine is not exactly zero, so the pose
+                // is stood back on the fit's own values by hand.
+                gun.localPosition = unmaykrRecoilBasePos;
+                gun.localRotation   = unmaykrRecoilBaseRot;
+                unmaykrRecoilActive = false;
+            }
+            else
+            {
+                float t    = (unmaykrRecoilUntil - Time.time) / UnmaykrRecoilLength;
+                float kick = Mathf.Sin((1f - Mathf.Clamp01(t)) * Mathf.PI);
+
+                gun.localPosition = unmaykrRecoilBasePos + Vector3.back * (UnmaykrRecoilKick * kick);
+                gun.localRotation = unmaykrRecoilBaseRot *
+                                    Quaternion.Euler(-UnmaykrRecoilPitch * kick, 0f, 0f);
+            }
+        }
+
+        bool trigger;
+
+        try
+        {
+            trigger = ControllerInputPoller.TriggerFloat(XRNode.RightHand) > 0.5f;
+        }
+        catch
+        {
+            return;
+        }
+
+        // Hold, not edge: the Unmaykr is full auto - the trigger
+        // staying down keeps the plasma pouring at the cooldown's pace.
+        if (trigger && gunAlive && HamburburData.LocalAdminAccess && Time.time >= unmaykrNextFire)
+            UnmaykrFire();
+    }
+
+    // The shot: pose read for the kick, cyan flash at the bore, the
+    // zap out to the room, a light buzz - then the bolt. The hit test
+    // runs at fire time (the aim was aimed while the trigger fell),
+    // but the damage waits on arrival: the bolt crosses the room and
+    // only then spends the point.
+    private static void UnmaykrFire()
+    {
+        if (!Alive(unmaykrAssetId))
+            return;
+
+        unmaykrNextFire = Time.time + UnmaykrFireCooldown;
+
+        Transform gun = GTConsole.ConsoleAssets[unmaykrAssetId].AssetObject.transform;
+
+        unmaykrRecoilBasePos = gun.localPosition;
+        unmaykrRecoilBaseRot = gun.localRotation;
+        unmaykrRecoilActive  = true;
+        unmaykrRecoilUntil   = Time.time + UnmaykrRecoilLength;
+
+        Vector3 muzzle = gun.TransformPoint(0f, UnmaykrMuzzleUp, UnmaykrMuzzleForward);
+        Vector3 dir    = gun.TransformDirection(Vector3.forward);
+
+        // Cyan, not the SSG's powder orange: this one reads as light.
+        SsgFlashAt(muzzle, 5f, 10f, 0.05f, new Color(0.35f, 0.9f, 1f));
+
+        GTConsole.ExecuteCommand("asset-playsound", ReceiverGroup.All, unmaykrAssetId, "Sound", null);
+
+        GorillaTagger tagger = GorillaTagger.Instance;
+
+        if (tagger != null)
+            tagger.StartVibration(false, 0.4f, 0.06f);
+
+        UnmaykrShootDemon(muzzle, dir);
+    }
+
+    // One shot against the room's demons: the same bounds-and-bore
+    // test the shotgun runs (the demons carry no colliders), one bolt
+    // per shot - the plasma's rate of fire is its own twin.
+    private static void UnmaykrShootDemon(Vector3 muzzle, Vector3 dir)
+    {
+        int[] targets = { wendigoAssetId, domainGuardId, doomSlayerAssetId, skinwalkerAssetId };
+
+        foreach (int id in targets)
+        {
+            if (!Alive(id))
+                continue;
+
+            // A demon mid-death-animation is already slain: skip it or
+            // the stamp-if-missing fallback resurrects a corpse.
+            if (demonDying.Contains(id))
+                continue;
+
+            if (!demonHp.ContainsKey(id))
+                StampDemon(id, demonBaseScale.TryGetValue(id, out float s) ? s : 1f);
+
+            Renderer[] renderers =
+                    GTConsole.ConsoleAssets[id].AssetObject
+                            .GetComponentsInChildren<Renderer>(true);
+
+            if (renderers.Length == 0)
+                continue;
+
+            Bounds b = renderers[0].bounds;
+
+            for (int i = 1; i < renderers.Length; i++)
+                b.Encapsulate(renderers[i].bounds);
+
+            Vector3 toCentre = b.center - muzzle;
+            Ray     ray      = new(muzzle, dir);
+
+            bool pierced = b.IntersectRay(ray, out float dist) && dist <= UnmaykrReach;
+            bool aimed   = Vector3.Angle(dir, toCentre) <= UnmaykrAimAssist;
+            bool hit     = toCentre.magnitude <= UnmaykrReach && (pierced || aimed);
+
+            if (!hit)
+                continue;
+
+            UnmaykrSpawnBolt(muzzle, dir, b.center, id);
+            return;
+        }
+
+        // Nothing in the way: the bolt still flies, out to the end of
+        // the reach, and spends nothing where it lands.
+        UnmaykrSpawnBolt(muzzle, dir, muzzle + dir * UnmaykrReach, -1);
+    }
+
+    // One bolt: a short cyan sliver stretched down its own flight
+    // path, riding out of the bore at UnmaykrBulletSpeed. Arrival
+    // spends the hit point (or nothing, for the air shot).
+    private static void UnmaykrSpawnBolt(Vector3 muzzle, Vector3 dir, Vector3 aimPoint,
+            int targetId)
+    {
+        Vector3 toAim  = aimPoint - muzzle;
+        float   length = toAim.magnitude;
+
+        if (length < 0.01f)
+        {
+            if (targetId >= 0)
+                SsgSpendHit(targetId, aimPoint, dir);
+
+            return;
+        }
+
+        GameObject visual = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        visual.name = "RIFTIX_UnmaykrBolt";
+
+        // Pure light, no physics: the collider goes the moment the
+        // primitive exists, so nothing in the room can ever bump it.
+        Object.Destroy(visual.GetComponent<Collider>());
+
+        visual.transform.position   = muzzle + dir * 0.2f;
+        visual.transform.rotation   = Quaternion.LookRotation(dir);
+        visual.transform.localScale = new Vector3(0.025f, 0.025f, 0.22f);
+
+        Renderer renderer = visual.GetComponent<Renderer>();
+
+        if (renderer != null)
+            SetFxMaterial(renderer, FinaleOpaqueMaterial(new Color(0.4f, 0.95f, 1f)));
+
+        unmaykrBolts.Add(new UnmaykrBolt
+        {
+                Visual = visual,
+                Dir    = dir,
+                // The bolt starts twenty centimetres out of the bore,
+                // so that much of the trip is already done.
+                Remaining = length - 0.2f,
+                TargetId  = targetId,
+                AimPoint  = aimPoint,
+        });
+    }
+
+    // Advance every bolt; the one that runs out of road spends its
+    // hit point where it was aimed. Anything solid between the nose
+    // and the aim point eats it first - cyan spark on the wall.
+    private static void UnmaykrFlyBolts()
+    {
+        for (int i = unmaykrBolts.Count - 1; i >= 0; i--)
+        {
+            UnmaykrBolt bolt = unmaykrBolts[i];
+
+            if (bolt.Visual == null)
+            {
+                unmaykrBolts.RemoveAt(i);
+                continue;
+            }
+
+            float step = UnmaykrBulletSpeed * Time.deltaTime;
+
+            bool blocked = Physics.Raycast(bolt.Visual.transform.position, bolt.Dir,
+                               out RaycastHit bar, step, ConsoleUtils.NoInvisLayerMask()) &&
+                           bar.distance <= bolt.Remaining;
+
+            if (blocked)
+            {
+                Object.Destroy(bolt.Visual);
+                unmaykrBolts.RemoveAt(i);
+
+                SsgFlashAt(bar.point, 2.5f, 6f, 0.05f, new Color(0.5f, 0.95f, 1f));
+                continue;
+            }
+
+            bolt.Remaining -= step;
+            bolt.Visual.transform.position += bolt.Dir * step;
+
+            if (bolt.Remaining > 0f)
+                continue;
+
+            Vector3 land = bolt.AimPoint;
+            int     id   = bolt.TargetId;
+
+            Object.Destroy(bolt.Visual);
+            unmaykrBolts.RemoveAt(i);
+
+            if (id >= 0)
+                SsgSpendHit(id, land, bolt.Dir);
+        }
+    }
+
+    private static void DropUnmaykrFX()
+    {
+        // Bolts in the air die with the gun that fired them: nothing
+        // is left flying after the button reads OFF.
+        foreach (UnmaykrBolt bolt in unmaykrBolts)
+        {
+            if (bolt.Visual != null)
+                Object.Destroy(bolt.Visual);
+        }
+
+        unmaykrBolts.Clear();
+
+        unmaykrRecoilActive = false;
+    }
+
+    // ---------------------------------------------------------------------
     // BFG-9000 - bundles/riftix_bfg, built by Assets/BuildBfgBundle from
     // the bfg-9000 pack (one FBX, four PBR maps and the pack's green
     // emission mask, so the strips, dots and the muzzle slit glow in a
@@ -11016,6 +12420,11 @@ public abstract class ConsoleAssetPages
     // own clock, but a switch-off mid-burst must take them down now
     // rather than leave green haze hanging after the button reads OFF.
     private static readonly List<GameObject> bfgClouds = new();
+
+    // The cloud shader, resolved once: BfgParticleCloud builds six
+    // clouds per shot and each used to walk the whole fallback
+    // chain by string on the frame the blast landed.
+    private static Shader bfgCloudShader;
 
     private static GameObject bfgShock;
 
@@ -11394,6 +12803,12 @@ public abstract class ConsoleAssetPages
     // and that ray only ever sees the room. Whatever it meets,
     // detonates there; otherwise the ball runs out of road at the end
     // of its reach or its clock and detonates on empty ground.
+
+    // The demon ids BfgFlyBalls walks, refilled on every call (they
+    // are plain fields that reset when an asset leaves the room) so
+    // no array has to be born per ball per frame.
+    private static readonly int[] bfgBallTargets = new int[4];
+
     private static void BfgFlyBalls()
     {
         for (int i = bfgBalls.Count - 1; i >= 0; i--)
@@ -11423,9 +12838,16 @@ public abstract class ConsoleAssetPages
 
             int   hitId     = -1;
             float hitDist   = float.MaxValue;
-            int[] targets   = { wendigoAssetId, domainGuardId, doomSlayerAssetId, skinwalkerAssetId };
 
-            foreach (int id in targets)
+            // Re-read, not captured: these ids come and go with the
+            // assets, so a snapshot would go stale - and a fresh array
+            // per ball per frame was nothing but GC. Filled in place.
+            bfgBallTargets[0] = wendigoAssetId;
+            bfgBallTargets[1] = domainGuardId;
+            bfgBallTargets[2] = doomSlayerAssetId;
+            bfgBallTargets[3] = skinwalkerAssetId;
+
+            foreach (int id in bfgBallTargets)
             {
                 if (!Alive(id))
                     continue;
@@ -11533,6 +12955,10 @@ public abstract class ConsoleAssetPages
         CoroutineManager.Instance.StartCoroutine(BfgShockwave(pos));
         BfgSparks(pos);
 
+        // What it LEAVES, which is most of what makes a blast feel
+        // like it happened in a place instead of in the air.
+        BfgBlastAftermath(pos, shotDir);
+
         int[] targets = { wendigoAssetId, domainGuardId, doomSlayerAssetId, skinwalkerAssetId };
 
         foreach (int id in targets)
@@ -11601,11 +13027,320 @@ public abstract class ConsoleAssetPages
                 1.5f, -0.15f * scale, true);
     }
 
+    // Everything the 9000's blast leaves standing after the flash:
+    // a wave rolled flat across the floor under it, a pool of its own
+    // light cooling on the deck, a lance thrown down the line it came
+    // in on, a rain of warm embers, and a slow column of smoke. The
+    // 10000 has had all of these from the start; the 9000 stopped at
+    // the edge of its own flash, so its detonations happened to the
+    // air and to nothing else. None of it is gameplay - it is the
+    // difference between a light switching off and something being
+    // burned.
+    private static void BfgBlastAftermath(Vector3 pos, Vector3 shotDir)
+    {
+        // The floor, if there is one close enough to answer. Five
+        // metres is the cut-off: a ball that detonates high on a wall
+        // has no deck to talk to, and a pool painted ten metres below
+        // the blast would read as a mistake rather than as light.
+        Vector3 below = pos + Vector3.up * 0.4f;
+
+        bool grounded = Physics.Raycast(below, Vector3.down, out RaycastHit ground,
+                5.4f, ConsoleUtils.NoInvisLayerMask());
+
+        if (grounded)
+        {
+            Vector3 deck = new Vector3(ground.point.x, ground.point.y + 0.04f,
+                    ground.point.z);
+
+            // The wave in the deck, thrown wide fast and narrowing as
+            // it spends itself - the pressure you feel in your legs,
+            // made visible, on the one surface that can carry it.
+            CoroutineManager.Instance.StartCoroutine(
+                    Bfg10kShockwave(deck, Vector3.up, BfgBlastRadius * 2.2f, 1.1f,
+                            new Color(0.5f, 1f, 0.55f, 0.55f), 0));
+
+            // And the pool of light it leaves lying there, cooling
+            // from white-green to nothing over a couple of seconds.
+            CoroutineManager.Instance.StartCoroutine(BfgBlastPool(deck));
+        }
+
+        // The lance: motes fired down the line the ball arrived on,
+        // so the detonation has a DIRECTION and not only a place.
+        Vector3 line = shotDir.sqrMagnitude > 0.0001f
+                ? shotDir.normalized
+                : Vector3.up;
+
+        BfgParticleCloud(pos, 44, new Color(0.85f, 1f, 0.9f, 0.95f),
+                new ParticleSystem.MinMaxCurve(14f, 34f),
+                new ParticleSystem.MinMaxCurve(0.06f, 0.20f),
+                0.55f, 0.5f, false, line);
+
+        // The rain: warm embers thrown up and out and pulled back
+        // down. The only warm colour this gun owns - heat, not light,
+        // and the last thing still moving once the green has gone.
+        BfgParticleCloud(pos, 40, new Color(1f, 0.76f, 0.42f, 0.9f),
+                new ParticleSystem.MinMaxCurve(4f, 12f),
+                new ParticleSystem.MinMaxCurve(0.08f, 0.24f),
+                2.2f, 1.6f, false);
+
+        // The smoke. Not fire, not light - hot gas lifting off the
+        // floor and hanging, which is the piece that says something
+        // physical was burned rather than something luminous merely
+        // switched on.
+        CoroutineManager.Instance.StartCoroutine(
+                BfgBlastSmoke(grounded ? new Vector3(ground.point.x,
+                                                     ground.point.y + 0.2f,
+                                                     ground.point.z)
+                                       : pos));
+
+        // And a light that FADES. The shared muzzle flash is a hard
+        // cut - full intensity, then gone - which is right for a
+        // strobe and wrong for an explosion, because nothing in the
+        // world switches off at full brightness. This one rides
+        // underneath it and dies over the best part of a second, so
+        // the room falls back to normal instead of being handed back.
+        CoroutineManager.Instance.StartCoroutine(BfgBlastLight(pos));
+    }
+
+    // The blast's own light, ramping down. Separate from the shared
+    // muzzle flash on purpose: that slot belongs to the shotgun and
+    // gets overwritten by the next shot from any gun in the room, so
+    // a blast that leaned on it would lose its decay to a pellet.
+    private static IEnumerator BfgBlastLight(Vector3 at)
+    {
+        GameObject source = new GameObject("RIFTIX_BfgBlastLight");
+        source.transform.position = at;
+
+        Light light = source.AddComponent<Light>();
+        light.type      = LightType.Point;
+        light.color     = new Color(0.55f, 1f, 0.6f);
+        light.range     = 26f;
+        light.intensity = 24f;
+        light.shadows   = LightShadows.None;
+
+        const float life = 0.85f;
+        float       born = Time.time;
+
+        while (Time.time - born < life && source != null)
+        {
+            float k = (Time.time - born) / life;
+
+            // Squared, so it holds bright for a heartbeat and then
+            // falls away - a linear ramp reads as a dimmer being
+            // turned, not as heat leaving.
+            float cool = (1f - k) * (1f - k);
+
+            light.intensity = 24f * cool;
+            light.range     = Mathf.Lerp(18f, 28f, k);
+
+            yield return null;
+        }
+
+        if (source != null)
+            Object.Destroy(source);
+    }
+
+    // The blast's light lying on the ground and cooling. One quad,
+    // flat on the deck, spreading as it dims - heat does not switch
+    // off, it stops being visible. Self-cleaning: the object and its
+    // material go together when the clock runs out.
+    private static IEnumerator BfgBlastPool(Vector3 at)
+    {
+        GameObject pool = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(pool.GetComponent<Collider>());
+        pool.name = "RIFTIX_BfgPool";
+        pool.transform.position = at;
+
+        // A quad's face is its local -Z, so tipping it ninety degrees
+        // about X points that face at the sky and makes it a decal
+        // instead of a wall.
+        pool.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+
+        Renderer poolRenderer = pool.GetComponent<Renderer>();
+
+        if (poolRenderer == null)
+        {
+            Object.Destroy(pool);
+            yield break;
+        }
+
+        Material mat = FinaleTransparentMaterial(new Color(0.45f, 1f, 0.5f, 0.85f), true);
+
+        if (mat == null)
+        {
+            Object.Destroy(pool);
+            yield break;
+        }
+
+        mat.mainTexture = Bfg10kGlowTexture();
+        SetFxMaterial(poolRenderer, mat);
+
+        const float life = 2.6f;
+        float       born = Time.time;
+
+        while (Time.time - born < life)
+        {
+            if (pool == null || mat == null)
+                break;
+
+            float k = (Time.time - born) / life;
+
+            // Wide and quick at the start, then spreading slower as
+            // it dims: the pool grows while it dies, the way heat
+            // does, rather than sitting at one size and fading.
+            float grow = 1f - (1f - k) * (1f - k);
+
+            pool.transform.localScale = Vector3.one * Mathf.Lerp(3.2f, 11f, grow);
+            mat.color = new Color(0.45f, 1f, 0.5f, 0.85f * (1f - k) * (1f - k));
+
+            yield return null;
+        }
+
+        if (pool != null)
+            Object.Destroy(pool);
+
+        if (mat != null)
+            Object.Destroy(mat);
+    }
+
+    // Hot gas lifting off the floor and hanging there, cooling out of
+    // a warm grey into nearly nothing. Emitted once, then left to
+    // burn itself out; the material dies with the system so a second
+    // blast a second later starts from clean.
+    private static IEnumerator BfgBlastSmoke(Vector3 at)
+    {
+        GameObject puff = new GameObject("RIFTIX_BfgSmoke");
+        puff.transform.position = at;
+
+        ParticleSystem smoke = puff.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = smoke.main;
+        main.loop            = false;
+        main.playOnAwake     = true;
+        main.duration        = 1f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(3.5f, 7f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.5f, 2.2f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(1.6f, 5f);
+        main.startColor      = new Color(0.66f, 0.7f, 0.74f, 0.32f);
+        main.gravityModifier = -0.01f;      // hot gas rises, then hangs
+        main.maxParticles    = 44;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+        main.scalingMode     = ParticleSystemScalingMode.Hierarchy;
+        main.cullingMode     = ParticleSystemCullingMode.AlwaysSimulate;
+
+        ParticleSystem.EmissionModule emission = smoke.emission;
+        emission.rateOverTime = 30f;
+
+        // A wide cone pointing straight up: a column, not a jet.
+        ParticleSystem.ShapeModule shape = smoke.shape;
+        shape.shapeType = ParticleSystemShapeType.Cone;
+        shape.angle     = 30f;
+        shape.radius    = 1.4f;
+
+        ParticleSystem.LimitVelocityOverLifetimeModule settle =
+                smoke.limitVelocityOverLifetime;
+        settle.enabled = true;
+        settle.limit   = 2.4f;
+        settle.dampen  = 0.55f;
+
+        ParticleSystemRenderer smokeRenderer =
+                smoke.GetComponent<ParticleSystemRenderer>();
+
+        Material smokeMat = FinaleTransparentMaterial(
+                new Color(0.66f, 0.7f, 0.74f, 0.32f), true);
+
+        if (smokeMat != null)
+        {
+            smokeMat.mainTexture = Bfg10kGlowTexture();
+
+            if (smokeRenderer != null)
+                SetFxMaterial(smokeRenderer, smokeMat);
+        }
+
+        smoke.Emit(44);
+
+        const float life = 6f;
+        float       born = Time.time;
+
+        while (Time.time - born < life && puff != null)
+        {
+            if (smokeMat == null)
+                break;
+
+            float k = 1f - (Time.time - born) / life;
+
+            smokeMat.color = new Color(0.6f, 0.66f, 0.72f,
+                    Mathf.Clamp01(0.32f * (0.2f + 0.8f * k)));
+
+            yield return null;
+        }
+
+        if (puff != null)
+            Object.Destroy(puff);
+
+        if (smokeMat != null)
+            Object.Destroy(smokeMat);
+    }
+
+    // The charge BLAST made solid: irregular shards of the world
+    // torn out of the mouth and thrown down-range - dull hot rock
+    // with the plasma's heat still rolling across its faces,
+    // tumbling on its own spin, gone inside two seconds. NO
+    // colliders on purpose: these are set dressing, so a drifting
+    // chunk can never shove the player, catch a wall, or trip a
+    // physics callback in someone else's room. Gravity is the
+    // world's own, so on the flat map the shards drift down on
+    // the moon's pull instead of raining.
+    private static void Bfg10kDebris(Vector3 pos, Vector3 dir, float scale)
+    {
+        // ONE material for the whole burst instead of sixteen: the
+        // shards are identical rock wearing the same rolling heat,
+        // so they share one surface - sixteen fewer material
+        // builds and sixteen fewer shader chains on the exact
+        // frame the blast lands, which is the frame the game can
+        // least afford to lose. The cleaner on the first shard to
+        // die takes it down with the burst.
+        Material shared = FinaleOpaqueMaterial(new Color(0.32f, 0.35f, 0.31f));
+
+        if (shared != null)
+            shared.mainTexture = Bfg10kPlasmaFrames()[0];
+
+        for (int i = 0; i < 16; i++)
+        {
+            GameObject shard = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Object.Destroy(shard.GetComponent<Collider>());
+            shard.name = "RIFTIX_Bfg10kShard";
+
+            shard.transform.position = pos +
+                    UnityEngine.Random.onUnitSphere * (1.6f * scale);
+            shard.transform.rotation = UnityEngine.Random.rotation;
+
+            // Never a cube: every shard is a different sliver, so
+            // the burst reads as rubble instead of dice.
+            shard.transform.localScale = new Vector3(
+                    UnityEngine.Random.Range(0.14f, 0.55f),
+                    UnityEngine.Random.Range(0.10f, 0.38f),
+                    UnityEngine.Random.Range(0.24f, 0.80f)) * scale * 2.2f;
+
+            Renderer shardRenderer = shard.GetComponent<Renderer>();
+
+            if (shardRenderer != null && shared != null)
+                SetFxMaterial(shardRenderer, shared);
+
+            Rigidbody body = shard.AddComponent<Rigidbody>();
+            body.velocity = dir * UnityEngine.Random.Range(9f, 26f) * scale +
+                            UnityEngine.Random.onUnitSphere * 7f * scale;
+            body.angularVelocity = UnityEngine.Random.onUnitSphere * 14f;
+
+            Object.Destroy(shard, 1.9f);
+        }
+    }
+
     // One cloud: a world-space burst of billboards with drag and a
     // colour-over-life fade, self-destroying after its lifetime.
     private static void BfgParticleCloud(Vector3 pos, int count, Color colour,
             ParticleSystem.MinMaxCurve speed, ParticleSystem.MinMaxCurve size,
-            float lifetime, float gravity, bool drag)
+            float lifetime, float gravity, bool drag, Vector3? direction = null)
     {
         GameObject cloud = new("RIFTIX_BfgCloud");
         cloud.transform.position = pos;
@@ -11632,6 +13367,19 @@ public abstract class ConsoleAssetPages
         shape.shapeType       = ParticleSystemShapeType.Sphere;
         shape.radius          = 0.35f;
         shape.radiusThickness = 1f;
+
+        // Aimed spray: an optional cone instead of a ball. Grit
+        // climbing off a planet's face when the beam bites has
+        // to point at the sky - a sphere burst forgets which way
+        // up the world is and puffs inward.
+        if (direction.HasValue)
+        {
+            shape.shapeType = ParticleSystemShapeType.Cone;
+            shape.radius    = 0.6f;
+            shape.angle     = 24f;
+            cloud.transform.rotation =
+                    Quaternion.FromToRotation(Vector3.up, direction.Value);
+        }
 
         if (drag)
         {
@@ -11667,12 +13415,21 @@ public abstract class ConsoleAssetPages
 
         ParticleSystemRenderer renderer = cloud.GetComponent<ParticleSystemRenderer>();
 
-        Shader shader =
-                Shader.Find("Universal Render Pipeline/Particles/Unlit")
-                ?? Shader.Find("Universal Render Pipeline/Particles/Lit")
-                ?? Shader.Find("Particles/Standard Unlit")
-                ?? Shader.Find("Legacy Shaders/Particles/Alpha Blended")
-                ?? Shader.Find("Sprites/Default");
+        // Resolved once per session: the five-way fallback chain
+        // runs on every cloud of every shot, and a shot is six
+        // clouds - string lookups on the exact frame the blast
+        // lands for nothing. The first find wins and sticks.
+        if (bfgCloudShader == null)
+        {
+            bfgCloudShader =
+                    Shader.Find("Universal Render Pipeline/Particles/Unlit")
+                    ?? Shader.Find("Universal Render Pipeline/Particles/Lit")
+                    ?? Shader.Find("Particles/Standard Unlit")
+                    ?? Shader.Find("Legacy Shaders/Particles/Alpha Blended")
+                    ?? Shader.Find("Sprites/Default");
+        }
+
+        Shader shader = bfgCloudShader;
 
         if (shader != null)
         {
@@ -12159,16 +13916,49 @@ public abstract class ConsoleAssetPages
 
     // The main shot: one LONG green beam straight down the barrel
     // that stops at whatever stands in front of it - the Critter map
-    // wall, a rock, a player in the way - and bursts where it lands.
-    // Six hundred metres of reach so the beam crosses the whole map
-    // when the way is clear (it still stops dead on real geometry);
-    // three seconds of burn so it reads as a beat, not a flicker.
-    // Widths scale with the gun: five times the cannon, five times
-    // the line, so it keeps the same proportion it had at thirty.
+    // wall, a rock, a player in the way, a WORLD hanging in the sky
+    // - and bursts where it lands. Three thousand metres of reach:
+    // the flat map's Mars and Earth sit six hundred out with no
+    // collider between here and there, so the line has to run past
+    // them to even have a chance of meeting one; with nothing in
+    // the way it flies out to the star dome and stops on nothing,
+    // which reads as the beam simply leaving the sky. Still stops
+    // dead on real geometry; three seconds of burn so it reads as
+    // a beat, not a flicker. Widths scale with the gun: five times
+    // the cannon, five times the line, same proportion at thirty.
     private const float Bfg10kShotLife  = 3f;
-    private const float Bfg10kShotRange = 600f;
+    private const float Bfg10kShotRange = 3000f;
     private const float Bfg10kShotGlow  = 3.40f * Bfg10kScale;
     private const float Bfg10kShotCore  = 0.92f * Bfg10kScale;
+
+    // The AFTERGLOW the round leaves in the mouth: a white-hot ball
+    // swelling out of the barrel, a green haze hanging in front of
+    // it, and a pale halo welded to the muzzle lip - all three dying
+    // two seconds after the fire. The charge empties into the shot;
+    // this is what that much energy leaves behind, and it is the
+    // difference between a gun that FIRED and a gun that simply
+    // switched off. World sizes like the beam widths above (metres,
+    // gun scale folded in); the swell is the ball's own - it blows
+    // out across the mouth in well under a second, because a slow
+    // linear grow reads as a searchlight cone opening instead of a
+    // blast settling.
+    private const float Bfg10kAfterLife    = 2f;                   // seconds of residue
+    private const float Bfg10kAfterGrow    = 0.6f;                 // seconds to full swell
+    private const float Bfg10kAfterBallMax = 7f * Bfg10kScale;     // white ball at full swell
+    private const float Bfg10kAfterMistWide = 17f * Bfg10kScale;   // green haze disc
+    private const float Bfg10kAfterMistOut = 5f * Bfg10kScale;     // haze hangs this far forward
+    private const float Bfg10kAfterLipWide = 6.5f * Bfg10kScale;   // halo on the muzzle lip
+
+    // The CHARGE's corona: the ring of glow that circles the mouth
+    // while the ball swells - the energy the orb cannot hold, kept
+    // orbiting outside it instead of only sitting in the heart.
+    // World sizes in metres with the gun scale folded in, like the
+    // residue above; the ring widens from the first to the last
+    // second of the ten, and every blob carries its own breath.
+    private const int   Bfg10kCoronaCount = 10;                    // blobs in the ring
+    private const float Bfg10kCoronaIn    = 3f * Bfg10kScale;      // ring radius, charge start
+    private const float Bfg10kCoronaOut   = 8f * Bfg10kScale;      // ring radius, full charge
+    private const float Bfg10kCoronaBlob  = 2.6f * Bfg10kScale;    // blob width, full charge
 
     // Nothing within this of the mouth may end the beam: the barrel
     // itself, its own FX, any collider riding alongside the muzzle.
@@ -12213,11 +14003,26 @@ public abstract class ConsoleAssetPages
     // takes every change, pitch included, so the twelve second
     // resend and Console's late-join sync both see the aim as it
     // stands and the room watches the barrel tilt.
-    private const float Bfg10kAimSpeed       = 100f; // yaw degrees per second at full throw
-    private const float Bfg10kAimPitchSpeed  = 60f;  // pitch degrees per second
+    // The sweep is deliberately SLOW: this is a seventy metre
+    // cannon on a pedestal, not a wrist mount - full throw turns
+    // it thirty degrees a second (a quarter turn takes three
+    // seconds) and the nod is slower still, so aiming reads as
+    // heavy machinery winding round, the way a turret should
+    // move. The pose machinery below does not care how fast the
+    // numbers change - only that every change is taken.
+    private const float Bfg10kAimSpeed       = 30f; // yaw degrees per second at full throw
+    private const float Bfg10kAimPitchSpeed  = 16f;  // pitch degrees per second
     private const float Bfg10kPitchMin       = -45f; // barrel up (negative X tips +Z skyward)
     private const float Bfg10kPitchMax       = 25f;  // barrel down
     private const float Bfg10kAimDead        = 0.15f; // stick centre band
+
+    // PC drag-aim latch: true while the right mouse button is
+    // held AND the turret is planted. Movement parks its own RMB
+    // view-turn for as long as this stands, so on a desktop the
+    // drag sweeps the barrel instead of the world, and the view
+    // takes the drag back the moment the button lifts. The gun's
+    // own update clears it when the gun or the hold goes away.
+    public static bool DesktopTurretAimActive;
     private const float Bfg10kAimSendGap     = 0.15f; // seconds between pose sends
 
     private static bool    bfg10kAimSet;
@@ -12227,6 +14032,16 @@ public abstract class ConsoleAssetPages
     private static float   bfg10kPitch;
     private static bool    bfg10kAimDirty;
     private static float   bfg10kAimSentAt;
+
+    // The quiet after the last throw: when the keys let go, the
+    // pose is re-sent twice more (half a second and two seconds
+    // later) so a stale asset-setrotation packet still in flight
+    // through a lag spike gets overwritten by the newest aim
+    // instead of landing an OLD orientation on the gun - which is
+    // exactly the "it goes back" snap. The count resets every
+    // frame an input is held, so a live player always owns it.
+    private static float bfg10kAimQuietAt;
+    private static int   bfg10kAimQuietSends;
 
     // The pedestal, locked in world space while the gun above it
     // aims: the two base groups, the rotor ring they carry, and the
@@ -12264,6 +14079,67 @@ public abstract class ConsoleAssetPages
     private static Vector3    bfg10kFeedMouth;
     private static Vector3    bfg10kFeedTop;
     private static float      bfg10kFeedStart;
+
+    // What the gun does while it just STANDS there. Everything else
+    // on this page only exists once a charge starts, which left the
+    // planted cannon dead metal between shots: no light, no motion,
+    // nothing to tell the eye it is armed. This is the idle layer -
+    // a breathing glow on the mouth, a slow amber status lamp at the
+    // tail, and a lazy vent of pale fumes off the base - built lazily
+    // by the tick, torn down the moment the charge takes the mouth or
+    // the gun goes away. Both pieces ride the GUN, so aiming sweeps
+    // them with the barrel and a despawn takes them.
+    private static GameObject bfg10kIdleMouth;
+    private static Material   bfg10kIdleMouthMat;
+    private static GameObject bfg10kIdleLamp;
+    private static Material   bfg10kIdleLampMat;
+    private static float      bfg10kIdleNextVent;
+    private static bool       bfg10kIdleBuilt;
+
+    // Charge extras: the column of regolith and energy lifting off
+    // the floor into the gun (world-parented by the plant, like the
+    // ground pool, so aiming mid-charge cannot drag it), the ring
+    // clock that walks waves out across the floor as the charge
+    // climbs, and the row of barrel cells that light one at a time
+    // from tail to mouth. Born in StartCharge, animated in
+    // ChargeFX, killed in DropBfg10kCharge.
+    private static ParticleSystem bfg10kChargeRise;
+    private static float          bfg10kChargeWaveAt;
+    private static GameObject[]   bfg10kCells;
+    private static Material[]     bfg10kCellsMat;
+
+    // The debris ORBIT: ragged chunks of the world caught in the
+    // charge's own gravity, circling the ball and speeding up as it
+    // fills. They are parented to the orb, so the cancel that kills
+    // the orb takes the whole ring - no separate sweep needed - but
+    // the material is theirs alone and is dropped in
+    // DropBfg10kCharge. Animated in ChargeExtraFX on the same clock
+    // as everything else that grows with the charge.
+    private static GameObject[] bfg10kOrbit;
+    private static Material     bfg10kOrbitMat;
+    private static float        bfg10kOrbitSpin;
+
+    // The mouth's own tail light: one point light at the tail while
+    // the gun STANDS, breathing on a slow sine. It is the only
+    // light the idle layer carries - the mouth glow and the lamp are
+    // emissive quads - and it is what makes the planted cannon throw
+    // a faint green pool on the ground beside it instead of sitting
+    // in the dark. Born and killed with the idle rig.
+    private static Light bfg10kIdleLight;
+
+    // The charge's FINISH: a hard white snap in the last beat before
+    // the shot leaves, so the moment of firing has a punctuation mark
+    // instead of just a bigger orb. One-shot flag, re-armed by
+    // StartCharge.
+    private static bool bfg10kSnapped;
+
+    // The FLOOR's answer in the last seconds: four crackling bolts
+    // jumping from the ground pool up into the orb, world-parented
+    // because they span from a fixed floor point to a muzzle that
+    // moves when you aim. Re-stretched every frame in
+    // ChargeExtraFX, killed with the charge.
+    private static GameObject[] bfg10kBolt;
+    private static Material     bfg10kBoltMat;
 
     // The red target-lock plate - "SYSTEM LOCK ENGAGED" hanging in
     // front of your eyes for the whole charge, the way the reference
@@ -12341,16 +14217,51 @@ public abstract class ConsoleAssetPages
     // soft bloom spilling past it, and the four-point lens spike
     // crossing the bloom. All animated in GrowOrb.
     private static Material        bfg10kOrbCoreMat;
+    private static GameObject      bfg10kOrbCore;
     private static GameObject      bfg10kOrbBloom;
     private static Material        bfg10kOrbBloomMat;
     private static GameObject      bfg10kOrbStar;
     private static Material        bfg10kOrbStarMat;
+
+    // The inbound streaks: six plasma dashes diving into the heart
+    // from a shell around the orb, each on its own cadence with a
+    // direction that SNAPS fresh every cycle. Children of the orb,
+    // so the charge's own teardown takes them.
+    private static GameObject[]    bfg10kOrbStreaks;
+    private static Material[]      bfg10kOrbStreakMats;
 
     // Lock-on beams standing in the room, kept so DropBfg10kFX can
     // take them down with the gun that fired them - the BFG 9000's
     // list is its own, so a remove of one gun never kills the other's
     // beams.
     private static readonly List<GameObject> bfg10kBeams = new();
+
+    // The afterglow residue: three quads born with the shot, ticked
+    // every frame of it, destroyed the moment its two seconds run
+    // out or the gun dies. Children of the GUN, so a despawn takes
+    // the glow with it; deliberately NOT on the beam list above,
+    // because that list is the room's own FX sweep and this residue
+    // belongs to the shot's clock alone. The materials ride along
+    // in their own fields so a firing cannot pile detached
+    // materials up in the scene.
+    private static GameObject bfg10kAfterBall;
+    private static GameObject bfg10kAfterMist;
+    private static GameObject bfg10kAfterLip;
+    private static Material   bfg10kAfterBallMat;
+    private static Material   bfg10kAfterMistMat;
+    private static Material   bfg10kAfterLipMat;
+    private static float      bfg10kAfterBorn;
+
+    // The charge's corona: ten glow blobs circling the mouth in the
+    // muzzle's own plane, their materials held HERE rather than left
+    // to the renderer, so a cancelled charge takes both pieces and
+    // surfaces down. Children of the orb, so the charge's own
+    // teardown gets the objects even if this clear is skipped; the
+    // spin clock and the crackle timer run beside them.
+    private static GameObject[] bfg10kCorona;
+    private static Material[]   bfg10kCoronaMat;
+    private static float        bfg10kCoronaSpin;
+    private static float        bfg10kCrackleNext;
 
     // Born time for every beam-scoped object, so the orphan sweep
     // can tell a live beam from one whose coroutine died.
@@ -12436,6 +14347,11 @@ public abstract class ConsoleAssetPages
         bfg10kPlaced   = false;
         bfg10kAimSet   = false;
         bfg10kAimDirty = false;
+
+        // No barrel, no drag-aim claim: the desktop view gets its
+        // right-button turn back with the gun.
+        DesktopTurretAimActive = false;
+
         DropBfg10kFX();
     }
 
@@ -12467,6 +14383,47 @@ public abstract class ConsoleAssetPages
     // chasing you around the room.
     private static bool Bfg10kPlantPose()
     {
+        // Flat map override: the gun belongs on the base's roof at
+        // a fixed spot with the barrel turned toward the mountain -
+        // not wherever the ground ahead of your head happens to
+        // be. Consumed by exactly one plant.
+        //
+        // Taken WITHOUT the flag whenever the map is open, too: the
+        // override is only set by the map-open path, so pressing the
+        // BFG button while standing on the slab would otherwise plant
+        // the gun at your feet on the deck instead of on the roof it
+        // is supposed to live on - and the tooltip would be lying.
+        if (bfg10kPlantOverride || flatMap != null)
+        {
+            bool forced = bfg10kPlantOverride;
+
+            bfg10kPlantOverride = false;
+
+            Vector3 of = forced ? bfg10kPlantOverrideFwd : FlatMapGunFwd;
+            of.y = 0f;
+
+            if (of.sqrMagnitude < 0.0001f)
+                of = Vector3.forward;
+
+            of.Normalize();
+
+            Vector3 op = forced
+                    ? bfg10kPlantOverridePos
+                    : FlatMapCentre + FlatMapRoof;
+
+            bfg10kPlaced    = true;
+            bfg10kPlacedPos = new Vector3(op.x, op.y + Bfg10kHalfHigh, op.z);
+            bfg10kPlacedRot = Quaternion.LookRotation(of);
+
+            bfg10kGroundY  = op.y;
+            bfg10kPlantPos = bfg10kPlacedPos;
+
+            bfg10kAimSet   = false;
+            bfg10kAimDirty = false;
+
+            return true;
+        }
+
         VRRig localRig = VRRig.LocalRig;
 
         if (localRig == null || localRig.headMesh == null)
@@ -12654,8 +14611,15 @@ public abstract class ConsoleAssetPages
     // logged only when it CHANGES - so the log shows the exact
     // lifecycle (orb born, charge dropped, beam born, beam swept)
     // without spamming, and proves whether anything is still alive
-    // while the screen is green.
+    // while the screen is green. The four parts are tracked as
+    // themselves: the string is only built on the frame something
+    // actually moved, because it used to be concatenated EVERY frame
+    // just to be compared and thrown away.
     private static string bfg10kLastState;
+    private static bool   bfg10kLastOrb;
+    private static bool   bfg10kLastCharging;
+    private static int    bfg10kLastFx;
+    private static bool   bfg10kLastFlash;
 
     public static void Bfg10kTick()
     {
@@ -12667,13 +14631,30 @@ public abstract class ConsoleAssetPages
         // early return, so a gun removed mid-flash still settles.
         Bfg10kFlashTick();
 
-        string state = "orb=" + (bfg10kOrb != null) +
-                       " charging=" + bfg10kCharging +
-                       " fx=" + bfg10kFxBorn.Count +
-                       " flash=" + (ssgFlash != null);
+        // The standing gun's own layer: mouth breath, tail lamp,
+        // base vents. It stands itself down the instant a charge
+        // wants the mouth, and rebuilds on the next idle frame.
+        Bfg10kIdleTick();
 
-        if (state != bfg10kLastState)
+        bool orb    = bfg10kOrb != null;
+        bool flash  = ssgFlash != null;
+        int  fxBorn = bfg10kFxBorn.Count;
+
+        if (orb != bfg10kLastOrb ||
+            bfg10kCharging != bfg10kLastCharging ||
+            fxBorn != bfg10kLastFx ||
+            flash != bfg10kLastFlash)
         {
+            bfg10kLastOrb      = orb;
+            bfg10kLastCharging = bfg10kCharging;
+            bfg10kLastFx       = fxBorn;
+            bfg10kLastFlash    = flash;
+
+            string state = "orb=" + orb +
+                           " charging=" + bfg10kCharging +
+                           " fx=" + fxBorn +
+                           " flash=" + flash;
+
             bfg10kLastState = state;
             UnityEngine.Debug.Log("[RIFTIX] BFG10k state " + state);
         }
@@ -12709,6 +14690,11 @@ public abstract class ConsoleAssetPages
             if (bfg10kCharging)
                 DropBfg10kCharge();
 
+            // The PC drag-aim latch dies with the gun too, or the
+            // desktop view would stay parked on a held right
+            // button with no barrel left to move.
+            DesktopTurretAimActive = false;
+
             return;
         }
 
@@ -12719,9 +14705,10 @@ public abstract class ConsoleAssetPages
         if (UnityInput.Current.GetKeyDown(KeyCode.M) && !bfg10kCharging)
             Bfg10kStartCharge();
 
-        // Right stick turns the turret to aim - a no-op with the
-        // stick in its centre band, so the charge logic below is
-        // untouched either way.
+        // Right stick turns the turret to aim - on PC the arrow
+        // keys or a right-button mouse drag do the same job - a
+        // no-op with everything in its centre band, so the charge
+        // logic below is untouched either way.
         Bfg10kAimTick();
 
         if (!bfg10kCharging)
@@ -12735,6 +14722,8 @@ public abstract class ConsoleAssetPages
         float t = (Time.time - bfg10kChargeStart) / Bfg10kChargeTime;
 
         Bfg10kGrowOrb(t);
+        Bfg10kChargeFX(t);
+        Bfg10kChargeExtraFX(t);
         Bfg10kLockHudTick(t);
         Bfg10kChargePanels(t);
 
@@ -12771,6 +14760,55 @@ public abstract class ConsoleAssetPages
             y = 0f;
         }
 
+        // PC: the right stick does not exist on a desktop, so the
+        // turret takes NUMBER KEYS - 1 up, 0 down, 4 left, 5 right
+        // (digits or numpad) - plus the arrow keys and the MOUSE
+        // while the right button is held: the same drag that turns
+        // the player's view sweeps the barrel instead when the gun
+        // is planted. The delta folds into stick units at a
+        // fiftieth of a pixel and may overshoot the stick's own
+        // range: a slow drag creeps the heavy turret, a flick
+        // winds it up to three times as fast, and the centre band
+        // still eats hand jitter.
+        bool pcDrag = false;
+
+        try
+        {
+            Keyboard kb    = Keyboard.current;
+            Mouse    mouse = Mouse.current;
+
+            if (kb != null)
+            {
+                if (kb.leftArrowKey.isPressed)  x -= 0.7f;
+                if (kb.rightArrowKey.isPressed) x += 0.7f;
+                if (kb.upArrowKey.isPressed)    y += 0.7f;
+                if (kb.downArrowKey.isPressed)  y -= 0.7f;
+
+                // The number row: 4/5 yaw, 1/0 pitch - top row
+                // and numpad both, whichever hand is free.
+                if (kb.digit4Key.isPressed || kb.numpad4Key.isPressed) x -= 0.7f;
+                if (kb.digit5Key.isPressed || kb.numpad5Key.isPressed) x += 0.7f;
+                if (kb.digit1Key.isPressed || kb.numpad1Key.isPressed) y += 0.7f;
+                if (kb.digit0Key.isPressed || kb.numpad0Key.isPressed) y -= 0.7f;
+            }
+
+            if (mouse != null && mouse.rightButton.isPressed)
+            {
+                Vector2 delta = mouse.delta.ReadValue();
+
+                x = Mathf.Clamp(x + delta.x * 0.02f, -3f, 3f);
+                y = Mathf.Clamp(y + delta.y * 0.02f, -3f, 3f);
+
+                pcDrag = true;
+            }
+        }
+        catch
+        {
+            // No input system on this platform: stick only.
+        }
+
+        DesktopTurretAimActive = bfg10kPlaced && pcDrag;
+
         bool turn = Mathf.Abs(x) >= Bfg10kAimDead;
         bool nod  = Mathf.Abs(y) >= Bfg10kAimDead;
 
@@ -12778,6 +14816,26 @@ public abstract class ConsoleAssetPages
         {
             if (bfg10kAimDirty && Time.time - bfg10kAimSentAt >= Bfg10kAimSendGap)
                 SendBfg10kPose();
+
+            // Lag cannot snap the barrel back: while the player is
+            // NOT aiming, the transform is re-imposed from the
+            // stored pose every frame - a stale asset-setrotation
+            // packet arriving late through a spike would otherwise
+            // paint an OLD orientation on the gun and leave it
+            // there, which is exactly the "it goes back" snap.
+            Bfg10kHoldPose();
+
+            // And the final aim goes out twice more on the way
+            // quiet - half a second and two seconds after the last
+            // throw - so anything still in flight gets overwritten
+            // by the newest orientation instead of the oldest.
+            if (bfg10kAimSet && bfg10kAimQuietSends < 2 &&
+                Time.time - bfg10kAimQuietAt >=
+                    (bfg10kAimQuietSends == 0 ? 0.5f : 2f))
+            {
+                SendBfg10kPose();
+                bfg10kAimQuietSends++;
+            }
 
             return;
         }
@@ -12816,6 +14874,12 @@ public abstract class ConsoleAssetPages
             Bfg10kCaptureBase(gun);
 
             bfg10kAimSet = true;
+
+            // First throw: the quiet schedule starts here, so the
+            // post-input re-sends cannot fire before there has
+            // been an input to be quiet after.
+            bfg10kAimQuietAt    = Time.time;
+            bfg10kAimQuietSends = 0;
         }
 
         if (turn)
@@ -12839,6 +14903,12 @@ public abstract class ConsoleAssetPages
 
         // The foot stays planted no matter what the root just did.
         Bfg10kPinBase();
+
+        // Live input owns the quiet schedule: any pending
+        // post-input re-send starts over the moment the keys move
+        // again, so only a real release ever schedules them.
+        bfg10kAimQuietAt    = Time.time;
+        bfg10kAimQuietSends = 0;
 
         if (Time.time - bfg10kAimSentAt >= Bfg10kAimSendGap)
             SendBfg10kPose();
@@ -12913,6 +14983,39 @@ public abstract class ConsoleAssetPages
         GTConsole.ExecuteCommand("asset-setrotation", ReceiverGroup.All, bfg10kAssetId, bfg10kPlacedRot);
     }
 
+    // The local pose is the truth, re-imposed on the transform
+    // every idle frame. asset-setrotation travels to the room and
+    // back, so through a lag spike an OLD packet can land after
+    // newer input and paint the gun with an orientation the player
+    // already left behind - the barrel visibly "goes back" and,
+    // with the keys up, STAYS back until the next throw. Holding
+    // the stored pose here means a stale echo can never win: it
+    // is overwritten on the very next frame, and the two quiet
+    // re-sends in the caller overwrite it at the source too. The
+    // pedestal rides along exactly as it does while aiming.
+    private static void Bfg10kHoldPose()
+    {
+        if (!bfg10kAimSet || !bfg10kPlaced || !Alive(bfg10kAssetId))
+            return;
+
+        try
+        {
+            Transform held =
+                    GTConsole.ConsoleAssets[bfg10kAssetId].AssetObject.transform;
+
+            if (held == null)
+                return;
+
+            held.SetPositionAndRotation(bfg10kPlacedPos, bfg10kPlacedRot);
+            Bfg10kPinBase();
+        }
+        catch (System.Exception)
+        {
+            // The asset vanished between the Alive check and the
+            // fetch - nothing to hold. Next frame decides again.
+        }
+    }
+
     // How much of a beam's green sheath the camera is allowed to
     // see. Riding inside (or right beside) a three metre green tube
     // painted the WHOLE screen solid green and read as a bug rather
@@ -12932,6 +15035,27 @@ public abstract class ConsoleAssetPages
     // instead of showing it at full strength.
     private static Camera bfg10kEyeCam;
     private static bool   bfg10kEyeLogged;
+
+    // Cheap eye position for billboard maths that must never fail:
+    // the real Bfg10kEye does its own guards and can decline, and a
+    // bolt that skips a frame because of it visibly stutters. Falls
+    // back to the camera, then to the gun, then to a fixed offset.
+    private static Vector3 Bfg10kEyeApprox()
+    {
+        if (Bfg10kEye(out Vector3 eye))
+            return eye;
+
+        Camera cam = Camera.main;
+
+        if (cam != null)
+            return cam.transform.position;
+
+        if (bfg10kAssetId >= 0 && Alive(bfg10kAssetId))
+            return GTConsole.ConsoleAssets[bfg10kAssetId].AssetObject.transform.position
+                   + Vector3.up * 30f;
+
+        return Vector3.zero;
+    }
 
     private static bool Bfg10kEye(out Vector3 eye)
     {
@@ -13275,6 +15399,109 @@ public abstract class ConsoleAssetPages
         return bfg10kGlowTex;
     }
 
+    private static Texture2D bfg10kRingTex;
+
+    // The wavefront band, torn: its radius wanders with angle
+    // (sampled ON the circle so the seam closes) and the band
+    // breathes with it, so every ring here reads as torn air rather
+    // than a stamped donut - a flawless annulus is the synthetic
+    // tell. BFG-only: GetShockwaveTexture is shared with the Steam
+    // icon's own blast and stays untouched.
+    private static Texture2D Bfg10kRingTexture()
+    {
+        if (bfg10kRingTex != null)
+            return bfg10kRingTex;
+
+        const int size = 128;
+        bfg10kRingTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        bfg10kRingTex.wrapMode = TextureWrapMode.Clamp;
+
+        float centre = (size - 1) * 0.5f;
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float dx = x - centre;
+                float dy = y - centre;
+                float d  = Mathf.Sqrt(dx * dx + dy * dy) / centre;
+                float ang = Mathf.Atan2(dy, dx);
+
+                float wob = Mathf.PerlinNoise(Mathf.Cos(ang) * 1.7f + 4.3f,
+                                               Mathf.Sin(ang) * 1.7f + 4.3f) - 0.5f;
+                float bandC = 0.72f + 0.26f * wob;
+                float bandW = 0.20f + 0.12f * Mathf.PerlinNoise(
+                        Mathf.Cos(ang) * 2.9f + 11.7f,
+                        Mathf.Sin(ang) * 2.9f + 11.7f);
+
+                float band = Mathf.Clamp01(1f - (Mathf.Abs(d - bandC) / bandW));
+                float a    = band * band;
+
+                // Turbulence inside the band - never a clean gradient.
+                a *= 0.65f + 0.35f * Mathf.PerlinNoise(x * 0.13f + 3f, y * 0.13f + 3f);
+
+                px[y * size + x] = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
+            }
+        }
+
+        bfg10kRingTex.SetPixels(px);
+        bfg10kRingTex.Apply();
+
+        return bfg10kRingTex;
+    }
+
+    private static Texture2D bfg10kSplatterTex;
+
+    // The impact splash: a filled, TORN blob - ragged at the rim,
+    // bitten out inside, hot in the middle. A clean disc stamped on
+    // the wall is the synthetic tell this replaces.
+    private static Texture2D Bfg10kSplatterTexture()
+    {
+        if (bfg10kSplatterTex != null)
+            return bfg10kSplatterTex;
+
+        const int size = 128;
+        bfg10kSplatterTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        bfg10kSplatterTex.wrapMode = TextureWrapMode.Clamp;
+
+        float centre = (size - 1) * 0.5f;
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float dx = x - centre;
+                float dy = y - centre;
+                float d   = Mathf.Sqrt(dx * dx + dy * dy) / centre;
+                float ang = Mathf.Atan2(dy, dx);
+
+                // Rim radius tears hard with angle - no two wedges
+                // end at the same distance.
+                float rim = 0.50f + 0.42f * Mathf.PerlinNoise(
+                        Mathf.Cos(ang) * 2.3f + 17.1f,
+                        Mathf.Sin(ang) * 2.3f + 17.1f);
+
+                float a = Mathf.Clamp01(1f - d / Mathf.Max(0.15f, rim));
+                a = a * a * (3f - 2f * a);
+
+                // Bites out of the body.
+                a *= 0.5f + 0.5f * Mathf.PerlinNoise(x * 0.09f + 5f, y * 0.09f + 5f);
+
+                // Hot middle.
+                a = Mathf.Clamp01(a + Mathf.Clamp01(1f - d / 0.28f) * 0.85f);
+
+                px[y * size + x] = new Color(1f, 1f, 1f, a);
+            }
+        }
+
+        bfg10kSplatterTex.SetPixels(px);
+        bfg10kSplatterTex.Apply();
+
+        return bfg10kSplatterTex;
+    }
+
     // Two crossed quads carrying that strip on ONE shared material,
     // so the camera fade drives both at once. Each quad's local Y
     // runs down the beam (the gradient falls ACROSS the tube), and
@@ -13309,6 +15536,28 @@ public abstract class ConsoleAssetPages
 
         foreach (Transform child in glow)
             child.localScale = new Vector3(width, length, 1f);
+    }
+
+    // The two crossed quads get DIFFERENT widths, so the tube's
+    // cross-section is an ellipse whose axis turns over time. One
+    // shared width is a circle, and a circle is a primitive - the
+    // perfectly uniform cylinder is what gives a beam away as two
+    // stretched objects stacked end to end. Slow Perlin, never a
+    // ticking jitter: fast width changes chop the line into dashes.
+    private static void Bfg10kWobbleGlow(Transform glow, float wx, float wy)
+    {
+        if (glow == null)
+            return;
+
+        int i = 0;
+
+        foreach (Transform child in glow)
+        {
+            Vector3 sc   = child.localScale;
+            float   mult = (i++ & 1) == 0 ? wx : wy;
+
+            child.localScale = new Vector3(sc.x * mult, sc.y, 1f);
+        }
     }
 
     private static void Bfg10kFadeSheath(Material sheath, Vector3 from, Vector3 to,
@@ -13401,6 +15650,8 @@ public abstract class ConsoleAssetPages
             }
         }
 
+        bfg10kOrbCore = core;
+
         Light light = orb.AddComponent<Light>();
         light.type      = LightType.Point;
         light.color     = new Color(0.45f, 1f, 0.5f);
@@ -13439,6 +15690,40 @@ public abstract class ConsoleAssetPages
 
             bfg10kOrbArcs[i]    = arc;
             bfg10kOrbArcMats[i] = arcMat;
+        }
+
+        // Six dashes of plasma drawn IN from a shell around the
+        // ball: soft additive glows, no colliders, each on its own
+        // cadence so the charge visibly feeds instead of only
+        // swelling. Animated in GrowOrb; they die with the orb.
+        bfg10kOrbStreaks   = new GameObject[6];
+        bfg10kOrbStreakMats = new Material[6];
+
+        for (int i = 0; i < bfg10kOrbStreaks.Length; i++)
+        {
+            GameObject streak = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(streak.GetComponent<Collider>());
+            streak.name = "RIFTIX_Bfg10kStreak";
+            streak.transform.SetParent(orb.transform, false);
+
+            Renderer streakRenderer = streak.GetComponent<Renderer>();
+
+            bfg10kOrbStreakMats[i] = streakRenderer != null
+                    ? FinaleTransparentMaterial(new Color(0.85f, 1f, 0.9f, 0.85f), true)
+                    : null;
+
+            if (bfg10kOrbStreakMats[i] != null)
+            {
+                bfg10kOrbStreakMats[i].mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(streakRenderer, bfg10kOrbStreakMats[i]);
+
+                bfg10kOrbStreaks[i] = streak;
+            }
+            else
+            {
+                Object.Destroy(streak);
+                bfg10kOrbStreaks[i] = null;
+            }
         }
 
         // The halo: a soft radial glow billboarded onto the eye and
@@ -13561,7 +15846,7 @@ public abstract class ConsoleAssetPages
             // expanding off the orb, not a hard-edged shell sphere
             // - billboarded onto the eye in GrowOrb.
             if (pulseMat != null)
-                pulseMat.mainTexture = GetShockwaveTexture();
+                pulseMat.mainTexture = Bfg10kRingTexture();
 
             if (pulseMat != null)
             {
@@ -13719,6 +16004,253 @@ public abstract class ConsoleAssetPages
         bfg10kFeed    = feed;
         bfg10kFeedMat = feedMat;
 
+        // The floor ANSWERS the charge: a column of dust and light
+        // lifting off the ground and climbing toward the mouth. It is
+        // world-parented at the plant spot exactly like the ground
+        // pool, so aiming mid-charge cannot drag it off the pool it
+        // is feeding, and its emission is ramped by the clock in
+        // ChargeExtraFX - a lazy trickle at the start, a pillar by
+        // the last second. Born only when the gun actually has a
+        // floor under it; in a room with no plant there is nothing to
+        // lift.
+        // A charge cannot normally start on top of another, but if
+        // one ever did the old column and cell row would be orphaned
+        // here - take them down first rather than lose the handles.
+        if (bfg10kChargeRise != null)
+        {
+            Object.Destroy(bfg10kChargeRise.gameObject);
+            bfg10kChargeRise = null;
+        }
+
+        if (bfg10kCells != null)
+        {
+            for (int i = 0; i < bfg10kCells.Length; i++)
+            {
+                if (bfg10kCells[i] != null)
+                    Object.Destroy(bfg10kCells[i]);
+            }
+
+            bfg10kCells = null;
+        }
+
+        if (bfg10kCellsMat != null)
+        {
+            for (int i = 0; i < bfg10kCellsMat.Length; i++)
+            {
+                if (bfg10kCellsMat[i] != null)
+                    Object.Destroy(bfg10kCellsMat[i]);
+            }
+
+            bfg10kCellsMat = null;
+        }
+
+        if (bfg10kOrbit != null)
+        {
+            for (int i = 0; i < bfg10kOrbit.Length; i++)
+            {
+                if (bfg10kOrbit[i] != null)
+                    Object.Destroy(bfg10kOrbit[i]);
+            }
+
+            bfg10kOrbit = null;
+        }
+
+        if (bfg10kOrbitMat != null)
+        {
+            Object.Destroy(bfg10kOrbitMat);
+            bfg10kOrbitMat = null;
+        }
+
+        if (bfg10kBolt != null)
+        {
+            for (int i = 0; i < bfg10kBolt.Length; i++)
+            {
+                if (bfg10kBolt[i] != null)
+                    Object.Destroy(bfg10kBolt[i]);
+            }
+
+            bfg10kBolt = null;
+        }
+
+        if (bfg10kBoltMat != null)
+        {
+            Object.Destroy(bfg10kBoltMat);
+            bfg10kBoltMat = null;
+        }
+
+        if (bfg10kPlaced)
+        {
+            GameObject rise = new("RIFTIX_Bfg10kRise");
+            rise.transform.position = new Vector3(bfg10kPlantPos.x,
+                                                  bfg10kGroundY + 0.4f,
+                                                  bfg10kPlantPos.z);
+
+            ParticleSystem column = rise.AddComponent<ParticleSystem>();
+
+            ParticleSystem.MainModule riseMain = column.main;
+            riseMain.loop            = true;
+            riseMain.playOnAwake     = true;
+            riseMain.duration        = 1f;
+            riseMain.startLifetime   = new ParticleSystem.MinMaxCurve(1.4f, 3.2f);
+            riseMain.startSpeed      = new ParticleSystem.MinMaxCurve(2.5f, 8f);
+            riseMain.startSize       = new ParticleSystem.MinMaxCurve(
+                    0.10f * Bfg10kScale, 0.45f * Bfg10kScale);
+            riseMain.startColor      = new Color(0.5f, 1f, 0.55f, 0.8f);
+            riseMain.gravityModifier = -0.06f;      // floats UP: hot gas, moon dust
+            riseMain.maxParticles    = 300;
+            riseMain.simulationSpace = ParticleSystemSimulationSpace.World;
+
+            ParticleSystem.EmissionModule riseEmission = column.emission;
+            riseEmission.rateOverTime = 0f;          // ramped by the charge clock
+
+            ParticleSystem.ShapeModule riseShape = column.shape;
+            riseShape.shapeType       = ParticleSystemShapeType.Cone;
+            riseShape.angle           = 15f;
+            riseShape.radius          = 7f * Bfg10kScale;
+            riseShape.radiusThickness = 1f;
+            riseShape.rotation        = Vector3.zero;   // cone points up (+Y)
+
+            ParticleSystemRenderer riseRenderer = column.GetComponent<ParticleSystemRenderer>();
+
+            if (riseRenderer != null)
+            {
+                Material riseMat = FinaleTransparentMaterial(
+                        new Color(0.45f, 1f, 0.5f, 0.75f), true);
+
+                if (riseMat != null)
+                {
+                    riseMat.mainTexture = Bfg10kGlowTexture();
+                    SetFxMaterial(riseRenderer, riseMat);
+                }
+            }
+
+            bfg10kChargeRise = column;
+        }
+
+        // The barrel CELLS: nine glow pads strung above the spine
+        // from tail to mouth, dark at the start and lighting one at
+        // a time as the clock climbs - a charge gauge you can read
+        // from anywhere in the room, instead of only the orb's size
+        // telling you how close it is. They sit ABOVE the feed line
+        // (which already runs along the top of the metal) so nothing
+        // occludes them and the two never read as one strip.
+        bfg10kCells    = new GameObject[9];
+        bfg10kCellsMat = new Material[9];
+
+        float cellZ0 = mouthLocal.z - Bfg10kMeshLen * 0.94f;
+        float cellZ1 = mouthLocal.z - Bfg10kMeshLen * 0.08f;
+        float cellY  = topLocal + 2.1f;
+
+        for (int i = 0; i < bfg10kCells.Length; i++)
+        {
+            float u = bfg10kCells.Length > 1
+                    ? i / (float)(bfg10kCells.Length - 1) : 0f;
+
+            GameObject cell = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(cell.GetComponent<Collider>());
+            cell.name = "RIFTIX_Bfg10kCell";
+            cell.transform.SetParent(gun, false);
+            cell.transform.localPosition =
+                    new Vector3(mouthLocal.x, cellY, Mathf.Lerp(cellZ0, cellZ1, u));
+
+            Renderer cellRenderer = cell.GetComponent<Renderer>();
+
+            bfg10kCellsMat[i] = cellRenderer != null
+                    ? FinaleTransparentMaterial(new Color(0.55f, 1f, 0.6f, 0f), true)
+                    : null;
+
+            if (bfg10kCellsMat[i] != null)
+            {
+                bfg10kCellsMat[i].mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(cellRenderer, bfg10kCellsMat[i]);
+
+                bfg10kCells[i] = cell;
+            }
+            else
+            {
+                Object.Destroy(cell);
+                bfg10kCells[i] = null;
+            }
+        }
+
+        // The floor-wave clock starts a beat after the charge does,
+        // so the first ring arrives with the orb instead of racing
+        // ahead of it.
+        bfg10kChargeWaveAt = Time.time + 0.9f;
+
+        // The debris orbit: ten chunks hung on the orb itself, so
+        // one Destroy takes the ring. They start wide and slow and
+        // end tight and fast - the classic "everything is being
+        // pulled in" read, and the only thing on the gun that moves
+        // in a CIRCLE rather than pulsing.
+        bfg10kOrbitSpin  = 0f;
+        bfg10kSnapped    = false;
+        bfg10kOrbit      = new GameObject[10];
+        bfg10kOrbitMat   = FinaleTransparentMaterial(
+                new Color(0.75f, 1f, 0.8f, 0.9f), true);
+
+        if (bfg10kOrbitMat != null)
+            bfg10kOrbitMat.mainTexture = Bfg10kSplatterTexture();
+
+        for (int i = 0; i < bfg10kOrbit.Length; i++)
+        {
+            if (bfg10kOrbitMat == null)
+            {
+                bfg10kOrbit[i] = null;
+                continue;
+            }
+
+            GameObject shard = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(shard.GetComponent<Collider>());
+            shard.name = "RIFTIX_Bfg10kOrbit";
+            shard.transform.SetParent(orb.transform, false);
+
+            Renderer shardRenderer = shard.GetComponent<Renderer>();
+            SetFxMaterial(shardRenderer, bfg10kOrbitMat);
+
+            bfg10kOrbit[i] = shard;
+        }
+
+        // The floor bolts: four world-stretched arcs from the pool
+        // up into the ball. They only appear once the charge is
+        // serious (see ChargeExtraFX), which is what makes them read
+        // as the gun running out of things to hold back.
+        bfg10kBolt    = null;
+        bfg10kBoltMat = null;
+
+        if (bfg10kPlaced)
+        {
+            bfg10kBolt    = new GameObject[4];
+            bfg10kBoltMat = FinaleTransparentMaterial(
+                    new Color(0.85f, 1f, 0.9f, 0.9f), true);
+
+            if (bfg10kBoltMat != null)
+                bfg10kBoltMat.mainTexture = Bfg10kStripFrames()[0];
+
+            for (int i = 0; i < bfg10kBolt.Length; i++)
+            {
+                if (bfg10kBoltMat == null)
+                {
+                    bfg10kBolt[i] = null;
+                    continue;
+                }
+
+                GameObject bolt = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Object.Destroy(bolt.GetComponent<Collider>());
+                bolt.name = "RIFTIX_Bfg10kBolt";
+                bolt.transform.position = bfg10kPlantPos;
+
+                Renderer boltRenderer = bolt.GetComponent<Renderer>();
+                SetFxMaterial(boltRenderer, bfg10kBoltMat);
+
+                bfg10kBolt[i] = bolt;
+            }
+        }
+
+        // The corona comes up with the ball so the ring is already
+        // circling on frame one instead of popping in a beat later.
+        Bfg10kChargeCorona();
+
         Bfg10kGrowOrb(0f);
 
         GorillaTagger tagger = GorillaTagger.Instance;
@@ -13743,6 +16275,34 @@ public abstract class ConsoleAssetPages
 
         bfg10kOrb.transform.localScale = Vector3.one * (swell * pulse);
 
+        // IN FRONT of the barrel mouth: parented at the muzzle
+        // origin, the plasma heart sat embedded in the barrel
+        // housing and every angle showed only a faint smudge. It
+        // rides forward with the swell, so it always clears the
+        // tip of the barrel as it grows.
+        bfg10kOrb.transform.localPosition =
+                Vector3.forward * (swell * 0.5f + 0.35f);
+
+        // The heart is NOT a ball. Plasma squeezes and stretches on
+        // three out-of-phase clocks, so the silhouette never resolves
+        // into the perfect sphere that reads as a primitive dropped
+        // into the scene - it churns, and the rolling frames crawl
+        // over a shape that is different every frame.
+        if (bfg10kOrbCore != null)
+        {
+            float tq = Time.time * (3.1f + 5f * k);
+
+            Vector3 squash = new Vector3(
+                    1f + 0.32f * (Mathf.PerlinNoise(tq, 11.3f) - 0.5f),
+                    1f + 0.32f * (Mathf.PerlinNoise(tq + 37f, 5.9f) - 0.5f),
+                    1f + 0.32f * (Mathf.PerlinNoise(tq + 71f, 19.7f) - 0.5f));
+
+            bfg10kOrbCore.transform.localScale = squash * 0.42f;
+            bfg10kOrbCore.transform.localRotation =
+                    Quaternion.Euler(Time.time * 23f, Time.time * 37f,
+                                     Time.time * 15f);
+        }
+
         if (bfg10kOrbLight != null)
         {
             // Bright enough to light the GUN green as it swells -
@@ -13760,6 +16320,18 @@ public abstract class ConsoleAssetPages
             // the flicker multiplies on top.
             bfg10kOrbLight.intensity = Mathf.Lerp(0.8f, 6f, k) * flicker * Bfg10kScale;
             bfg10kOrbLight.range     = Mathf.Lerp(3f, 14f, k) * Bfg10kScale;
+
+            // Last three seconds: hard stutters of EXTRA light on
+            // top of the flicker - irregular beats off a noise
+            // gate, so the final moments alarm rather than ramp.
+            if (k > 0.7f)
+            {
+                float gate = Mathf.PerlinNoise(Time.time * 7f, 41.2f);
+
+                if (gate > 0.66f)
+                    bfg10kOrbLight.intensity +=
+                            7f * Bfg10kScale * ((k - 0.7f) / 0.3f);
+            }
         }
 
         // The sparks ramp with the clock: a few crackling at the
@@ -13774,13 +16346,91 @@ public abstract class ConsoleAssetPages
             shape.radius = Mathf.Lerp(0.3f, 1.2f, k);
         }
 
+        // The inbound streaks: each dash owns a cadence and a
+        // direction that SNAPS fresh every cycle - it appears out
+        // on the shell and dives into the white heart, fading in
+        // and out on its own arc. The shell rides the swell, so
+        // the feed grows with the ball; scale is divided back out
+        // of the orb's own transform scale or a 4.8x swell would
+        // turn a two metre dash into a ten metre slab.
+        if (bfg10kOrbStreaks != null)
+        {
+            // The orb's WORLD radius carries the gun's own scale
+            // with it, so the shell and the dash both size off it -
+            // and localScale is divided back out of lossyScale or
+            // a 4.8x swell on a 2.3x gun would turn a two metre
+            // dash into a fifty metre slab.
+            float ballR = bfg10kOrb.transform.lossyScale.x * 0.5f;
+            float guard = Mathf.Max(0.05f, bfg10kOrb.transform.lossyScale.x);
+            float shell = ballR * 1.9f + 0.8f;
+
+            for (int i = 0; i < bfg10kOrbStreaks.Length; i++)
+            {
+                GameObject streak = bfg10kOrbStreaks[i];
+
+                if (streak == null)
+                    continue;
+
+                float speed  = 0.5f + 0.19f * i;
+                float offset = i * 0.37f;
+                float cycleF = Time.time * speed + offset;
+                float phase  = Mathf.Repeat(cycleF, 1f);
+                int   cycle  = Mathf.FloorToInt(cycleF);
+
+                // Fresh direction per cycle: yaw anywhere, pitch
+                // clamped off the poles so no streak dives in from
+                // straight above the eye and vanishes edge-on.
+                float yaw   = Mathf.PerlinNoise(cycle * 3.7f, i * 11.3f) * 360f;
+                float pitch = (Mathf.PerlinNoise(cycle * 3.7f + 40f, i * 11.3f) - 0.5f) * 150f;
+                Vector3 dir = Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward;
+
+                float r = Mathf.Lerp(shell, ballR * 0.5f, phase * phase);
+
+                streak.transform.position =
+                        bfg10kOrb.transform.position + dir * r;
+
+                float dash = ballR * (0.55f + 0.45f * phase);
+
+                streak.transform.localScale =
+                        new Vector3(dash * 0.45f, dash, 1f) / guard;
+
+                if (Bfg10kEye(out Vector3 streakEye))
+                {
+                    Vector3 toEye = streakEye - streak.transform.position;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        streak.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+                }
+
+                if (bfg10kOrbStreakMats != null && bfg10kOrbStreakMats[i] != null)
+                {
+                    // Fade in off the shell, out into the heart -
+                    // and hotter as the clock runs down.
+                    float fade = Mathf.Sin(Mathf.PI * phase);
+
+                    bfg10kOrbStreakMats[i].color = new Color(
+                            0.85f, 1f, 0.9f,
+                            Mathf.Lerp(0.55f, 0.95f, k) * fade);
+                }
+            }
+        }
+
         // The halo: billboarded onto the eye and breathing with the
         // charge - green fire climbing around the white core as the
         // clock runs out. The core sphere occludes the glow's middle
         // by depth, so what shows is the spill around the centre.
         if (bfg10kOrbHalo != null)
         {
-            bfg10kOrbHalo.transform.localScale = Vector3.one * 2.2f;
+            // Never a clean circle: the falloff edge wanders on its
+            // own noise and the alpha stutters, so the glow reads as
+            // light in air rather than as a radial gradient painted
+            // on a quad - a perfect ring is the synthetic tell.
+            float wob  = 1f + 0.20f * (Mathf.PerlinNoise(Time.time * 6.5f, 3.3f) - 0.5f);
+            float axe  = 1f + 0.14f * (Mathf.PerlinNoise(Time.time * 4.7f, 17.9f) - 0.5f);
+
+            bfg10kOrbHalo.transform.localScale = new Vector3(
+                    2.2f * wob * axe, 2.2f * wob / Mathf.Max(0.5f, axe), 1f);
 
             if (Bfg10kEye(out Vector3 haloEye))
             {
@@ -13793,6 +16443,8 @@ public abstract class ConsoleAssetPages
             if (bfg10kOrbHaloMat != null)
             {
                 float haloRadius = bfg10kOrbHalo.transform.lossyScale.x * 0.5f;
+                float breath     = 0.86f + 0.14f *
+                        Mathf.PerlinNoise(Time.time * 21f, 8.1f);
 
                 // The boil: turbulence drifting up through the
                 // halo - a dead radial gradient is the AI tell,
@@ -13807,7 +16459,7 @@ public abstract class ConsoleAssetPages
                 Bfg10kFadeSheath(bfg10kOrbHaloMat,
                         bfg10kOrbHalo.transform.position,
                         bfg10kOrbHalo.transform.position,
-                        haloRadius, Mathf.Lerp(0.5f, 0.95f, k));
+                        haloRadius, Mathf.Lerp(0.5f, 0.95f, k) * breath);
             }
         }
 
@@ -13823,8 +16475,14 @@ public abstract class ConsoleAssetPages
         // behind it.
         if (bfg10kOrbBloom != null)
         {
+            // Elliptical and wandering: a perfectly round skirt is
+            // the single most synthetic shape in a glow stack.
+            float b1  = 1f + 0.24f * (Mathf.PerlinNoise(Time.time * 5.3f, 27.1f) - 0.5f);
+            float b2  = 1f + 0.24f * (Mathf.PerlinNoise(Time.time * 4.1f, 43.6f) - 0.5f);
+            float bs  = Mathf.Lerp(3.6f, 5.6f, k);
+
             bfg10kOrbBloom.transform.localScale =
-                    Vector3.one * Mathf.Lerp(3.6f, 5.6f, k);
+                    new Vector3(bs * b1, bs * b2, 1f);
 
             if (Bfg10kEye(out Vector3 bloomEye))
             {
@@ -14595,6 +17253,12 @@ public abstract class ConsoleAssetPages
     // charge is already running.
     private static void DropBfg10kCharge()
     {
+        // The corona's OBJECTS ride the orb, but its MATERIALS do
+        // not die with it - so the ring comes down here, before the
+        // orb does, and a cancelled charge leaves neither pieces
+        // nor surfaces behind.
+        Bfg10kCoronaClear();
+
         if (bfg10kOrb != null)
             Object.Destroy(bfg10kOrb);
 
@@ -14611,6 +17275,75 @@ public abstract class ConsoleAssetPages
         if (bfg10kFeed != null)
             Object.Destroy(bfg10kFeed);
 
+        // The charge's own extras: the floor column and the barrel
+        // cells. The column is world-parented (it must not ride the
+        // aim), the cells ride the gun - either way they die here so
+        // a cancelled charge leaves a bare gun again.
+        if (bfg10kChargeRise != null)
+        {
+            Object.Destroy(bfg10kChargeRise.gameObject);
+            bfg10kChargeRise = null;
+        }
+
+        if (bfg10kCells != null)
+        {
+            for (int i = 0; i < bfg10kCells.Length; i++)
+            {
+                if (bfg10kCells[i] != null)
+                    Object.Destroy(bfg10kCells[i]);
+            }
+        }
+
+        if (bfg10kCellsMat != null)
+        {
+            for (int i = 0; i < bfg10kCellsMat.Length; i++)
+            {
+                if (bfg10kCellsMat[i] != null)
+                    Object.Destroy(bfg10kCellsMat[i]);
+            }
+        }
+
+        bfg10kCells          = null;
+        bfg10kCellsMat       = null;
+        bfg10kChargeWaveAt   = 0f;
+
+        // The debris orbit rides the orb, so the pieces are already
+        // gone with it - only their material is not, and it is not
+        // the orb's to own.
+        if (bfg10kOrbit != null)
+        {
+            for (int i = 0; i < bfg10kOrbit.Length; i++)
+            {
+                if (bfg10kOrbit[i] != null)
+                    Object.Destroy(bfg10kOrbit[i]);
+            }
+        }
+
+        if (bfg10kOrbitMat != null)
+            Object.Destroy(bfg10kOrbitMat);
+
+        bfg10kOrbit    = null;
+        bfg10kOrbitMat = null;
+        bfg10kSnapped  = false;
+
+        // The floor bolts are world objects (they span pool to
+        // muzzle), so nothing else will take them - here, with the
+        // rest of the charge.
+        if (bfg10kBolt != null)
+        {
+            for (int i = 0; i < bfg10kBolt.Length; i++)
+            {
+                if (bfg10kBolt[i] != null)
+                    Object.Destroy(bfg10kBolt[i]);
+            }
+        }
+
+        if (bfg10kBoltMat != null)
+            Object.Destroy(bfg10kBoltMat);
+
+        bfg10kBolt    = null;
+        bfg10kBoltMat = null;
+
         bfg10kOrb         = null;
         bfg10kOrbLight    = null;
         bfg10kOrbPulse    = null;
@@ -14621,10 +17354,13 @@ public abstract class ConsoleAssetPages
         bfg10kOrbArcMats  = null;
         bfg10kOrbSparks   = null;
         bfg10kOrbCoreMat  = null;
+        bfg10kOrbCore     = null;
         bfg10kOrbBloom    = null;
         bfg10kOrbBloomMat = null;
         bfg10kOrbStar     = null;
         bfg10kOrbStarMat  = null;
+        bfg10kOrbStreaks  = null;
+        bfg10kOrbStreakMats = null;
         bfg10kDisc        = null;
         bfg10kDiscMat     = null;
         bfg10kFeed        = null;
@@ -14706,6 +17442,21 @@ public abstract class ConsoleAssetPages
 
         BfgBlastBurst(muzzle, Bfg10kScale);
 
+        // Two more breaths off the mouth: a white-hot spray of
+        // tiny fast motes straight out of the barrel, then the
+        // slow dark smoke that lifts a beat behind the flash and
+        // hangs - the shot leaves something in the air instead of
+        // vanishing the instant it leaves.
+        BfgParticleCloud(muzzle, 50, new Color(1f, 1f, 0.97f, 0.95f),
+                new ParticleSystem.MinMaxCurve(12f * Bfg10kScale, 30f * Bfg10kScale),
+                new ParticleSystem.MinMaxCurve(0.06f * Bfg10kScale, 0.22f * Bfg10kScale),
+                0.4f, 0.9f, false);
+
+        BfgParticleCloud(muzzle, 30, new Color(0.16f, 0.20f, 0.17f, 0.45f),
+                new ParticleSystem.MinMaxCurve(1.5f * Bfg10kScale, 4f * Bfg10kScale),
+                new ParticleSystem.MinMaxCurve(1.6f * Bfg10kScale, 3.6f * Bfg10kScale),
+                1.7f, -0.35f, true);
+
         GTConsole.ExecuteCommand("asset-playsound", ReceiverGroup.All, bfg10kAssetId, "Sound", null);
 
         // The MAIN shot: one long green beam down the barrel that
@@ -14720,6 +17471,8 @@ public abstract class ConsoleAssetPages
         Vector3 shotEnd = muzzle + shotDir * Bfg10kShotRange;
         float   shotAt  = Bfg10kShotRange;
         bool    struck  = false;
+        Transform shotSurface = null;
+        Vector3  shotNormal  = Vector3.up;
 
         // Triggers do NOT stop it. The Critter map is threaded with
         // invisible trigger volumes - the TeleportNodes among them -
@@ -14739,9 +17492,11 @@ public abstract class ConsoleAssetPages
 
             if (wall.distance < shotAt)
             {
-                shotAt = wall.distance;
-                shotEnd = wall.point;
-                struck  = true;
+                shotAt      = wall.distance;
+                shotEnd     = wall.point;
+                struck      = true;
+                shotSurface = wall.transform;
+                shotNormal  = wall.normal;
             }
         }
 
@@ -14754,7 +17509,73 @@ public abstract class ConsoleAssetPages
                     new ParticleSystem.MinMaxCurve(4f * Bfg10kScale, 11f * Bfg10kScale),
                     new ParticleSystem.MinMaxCurve(0.20f * Bfg10kScale, 0.55f * Bfg10kScale),
                     0.5f, 0.5f * Bfg10kScale, false);
+
+            // A world in the sky is a target like any other: the
+            // raycast met its collider, and the hit deserves the
+            // same burst every landing gets - sized up three fold
+            // because it happens six hundred metres away.
+            bool onPlanet = shotSurface != null &&
+                            shotSurface.name.StartsWith("RIFTIX_FlatMapPlanet");
+
+            // The surface answers with its own wave: a ring peeling
+            // off the wall across the surface normal - the far end
+            // of the twin waves the mouth threw, so the beam has a
+            // wave where it STARTS and one where it STOPS. Crossways
+            // to the normal means parallel to the face, which is the
+            // only way a wave can travel across a wall. Skipped on a
+            // planet: those have their own twin waves, three times
+            // the size, in Bfg10kPlanetImpact.
+            if (!onPlanet)
+            {
+                CoroutineManager.Instance.StartCoroutine(
+                        Bfg10kShockwave(shotEnd, shotNormal, 15f * Bfg10kScale, 0.7f,
+                                new Color(0.7f, 1f, 0.75f, 0.8f), 18));
+            }
+
+            CoroutineManager.Instance.StartCoroutine(
+                    Bfg10kImpactBurst(shotEnd, shotNormal, onPlanet ? 3.4f : 1f));
+
+            if (onPlanet)
+            {
+                // The planet answers with its own impact BEFORE it
+                // takes the crater: white core, twin shockwaves,
+                // corona, sky-jet - see Bfg10kPlanetImpact.
+                CoroutineManager.Instance.StartCoroutine(
+                        Bfg10kPlanetImpact(shotEnd, shotNormal));
+
+                // The sphere itself takes the crater - vertices
+                // pushed in around the strike, the burn and the
+                // glow left behind - see Bfg10kPlanetCrater.
+                Bfg10kPlanetCrater(shotSurface, shotEnd, shotNormal);
+            }
+            // On the flat map the beam CARVES: the terrain mesh
+            // takes a crater with a torn rim, the glow settles in,
+            // the scorch stays - and grey rock dust falls instead
+            // of the green grit a metal wall throws.
+            else if (flatMap != null && shotSurface != null &&
+                shotSurface.IsChildOf(flatMap.transform))
+            {
+                FlatMapDent(shotSurface, shotEnd, shotNormal);
+
+                BfgParticleCloud(shotEnd, 34, new Color(0.62f, 0.58f, 0.5f, 0.9f),
+                        new ParticleSystem.MinMaxCurve(3f * Bfg10kScale, 8f * Bfg10kScale),
+                        new ParticleSystem.MinMaxCurve(0.20f * Bfg10kScale, 0.55f * Bfg10kScale),
+                        0.6f, 1.4f, false);
+            }
         }
+
+        // The rubble: sixteen shards torn out of the mouth and
+        // thrown down the barrel's own line - placed after the
+        // raycast so the blast knows which way is DOWN-RANGE.
+        Bfg10kDebris(muzzle, shotDir, Bfg10kScale);
+
+        // A second, chunkier wave behind the first: seventy metres
+        // of cannon spitting one handful of shards reads as a spit
+        // rather than a blast, so the mouth throws two - then the
+        // waves, the lance and the ember rain the shot leaves in
+        // the air.
+        Bfg10kDebris(muzzle, shotDir, Bfg10kScale * 1.4f);
+        Bfg10kBlastFX(muzzle, shotDir);
 
         // One line per shot in the game log: where the beam went and
         // which eye the fades are measuring from. If the screen still
@@ -14949,7 +17770,7 @@ public abstract class ConsoleAssetPages
                 // 30 Hz width jitter that ran here chopped the
                 // lock-on into dashes. Slow ORGANIC breath only -
                 // Perlin, so the width wanders instead of ticking.
-                float crackle = 1f + 0.10f *
+                float crackle = 1f + 0.24f *
                         (Mathf.PerlinNoise(Time.time * 4.5f, 11.3f) - 0.5f);
 
                 // Fast brightness flicker over the width breath -
@@ -14957,6 +17778,17 @@ public abstract class ConsoleAssetPages
                 // reads as a texture pasted on the scene.
                 float flick = 0.82f + 0.18f *
                         Mathf.PerlinNoise(Time.time * 16f, 3.3f);
+
+                // The tube never holds a constant width: X and Y
+                // breathe on separate, slow clocks and the line
+                // rolls about its own axis, so the cross-section is
+                // a live ellipse instead of a dead-straight
+                // cylinder.
+                float wobX = 1f + 0.30f *
+                        (Mathf.PerlinNoise(Time.time * 3.5f, 2.1f) - 0.5f);
+                float wobY = 1f + 0.30f *
+                        (Mathf.PerlinNoise(Time.time * 2.7f, 26.4f) - 0.5f);
+                float beamRoll = Mathf.PerlinNoise(Time.time * 1.9f, 61.2f) * 360f;
 
                 // The eye, resolved ONCE per frame for every
                 // billboard below - Camera.main is not free and the
@@ -14969,11 +17801,13 @@ public abstract class ConsoleAssetPages
                 Bfg10kScroll(sheathMat, 0.7f);
 
                 beam.transform.position = from + span * 0.5f;
-                beam.transform.rotation = Quaternion.LookRotation(span / length);
+                beam.transform.rotation = Quaternion.LookRotation(span / length) *
+                        Quaternion.Euler(0f, 0f, beamRoll);
 
                 if (glow != null)
                 {
                     Bfg10kSizeGlow(glow.transform, Bfg10kBeamGlow * crackle, length);
+                    Bfg10kWobbleGlow(glow.transform, wobX, wobY);
                 }
 
                 // Never solid green from in here: the sheath fades
@@ -14988,6 +17822,7 @@ public abstract class ConsoleAssetPages
                 {
                     Bfg10kSizeGlow(glowIn.transform,
                             Bfg10kBeamGlow * 0.6f * crackle, length);
+                    Bfg10kWobbleGlow(glowIn.transform, wobY, wobX);
                 }
 
                 if (innerMat != null)
@@ -15011,7 +17846,7 @@ public abstract class ConsoleAssetPages
 
                         float ox = Mathf.PerlinNoise(snap * 1.7f, i * 13.1f) - 0.5f;
                         float oy = Mathf.PerlinNoise(snap * 1.7f + 50f, i * 13.1f) - 0.5f;
-                        float side = Bfg10kBeamGlow * crackle * 0.16f;
+                        float side = Bfg10kBeamGlow * crackle * 0.30f;
 
                         knots[i].transform.localPosition = new Vector3(
                                 ox * side, oy * side,
@@ -15198,6 +18033,11 @@ public abstract class ConsoleAssetPages
         // struck and flickers gently, nothing more.
         Light pool = null;
 
+        // The reference hit: a fan of rays out of the impact point.
+        GameObject   burst  = null;
+        GameObject[] rays   = null;
+        Material[]   rayMat = null;
+
         if (struck)
         {
             GameObject poolGo = new("RIFTIX_Bfg10kImpact");
@@ -15209,6 +18049,45 @@ public abstract class ConsoleAssetPages
             pool.range      = 12f * Bfg10kScale;
             pool.intensity  = 6f * Bfg10kScale;
             pool.shadows    = LightShadows.None;
+
+            // The money shot of the reference sequence: a dense fan
+            // of thin rays blasting out of the impact point in the
+            // plane of the view - white-hot at the middle, green out
+            // at the tips, gone inside three quarters of a second.
+            burst = new GameObject("RIFTIX_Bfg10kBurst");
+            burst.transform.position = to;
+            rays   = new GameObject[16];
+            rayMat = new Material[16];
+
+            for (int i = 0; i < rays.Length; i++)
+            {
+                float  angle = i * (360f / rays.Length)
+                                // Torn fan: every ray sits off the
+                                // perfect lattice, so the burst reads
+                                // as a splatter of light instead of
+                                // a stamped star.
+                                + (Mathf.PerlinNoise(i * 5.3f, 13.7f) - 0.5f) * 17f;
+                Vector3 dir  = Quaternion.AngleAxis(angle, Vector3.forward)
+                               * Vector3.up;
+
+                GameObject ray = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Object.Destroy(ray.GetComponent<Collider>());
+                ray.transform.SetParent(burst.transform, false);
+                ray.transform.localRotation =
+                        Quaternion.AngleAxis(angle, Vector3.forward);
+                ray.transform.localPosition = dir * 6f;
+
+                rayMat[i] = FinaleTransparentMaterial(
+                        new Color(0.85f, 1f, 0.88f, 0.9f), true);
+
+                if (rayMat[i] != null)
+                {
+                    rayMat[i].mainTexture = Bfg10kGlowTexture();
+                    SetFxMaterial(ray.GetComponent<Renderer>(), rayMat[i]);
+                }
+
+                rays[i] = ray;
+            }
         }
 
         // The beam lights the world it crosses: a point light riding
@@ -15258,7 +18137,10 @@ public abstract class ConsoleAssetPages
 
         if (struck)
         {
-            flare = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            // A bare sphere at the hit is a perfect ball - billboard
+            // a soft glow instead so the silhouette dissolves into
+            // light instead of showing geometry.
+            flare = GameObject.CreatePrimitive(PrimitiveType.Quad);
             Object.Destroy(flare.GetComponent<Collider>());
             flare.name = "RIFTIX_Bfg10kFlare";
             flare.transform.position = to;
@@ -15270,7 +18152,10 @@ public abstract class ConsoleAssetPages
                 flareMat = FinaleTransparentMaterial(new Color(0.3f, 1f, 0.35f, 0.7f), true);
 
                 if (flareMat != null)
+                {
+                    flareMat.mainTexture = Bfg10kGlowTexture();
                     SetFxMaterial(flareRenderer, flareMat);
+                }
                 else
                 {
                     Object.Destroy(flare);
@@ -15307,10 +18192,11 @@ public abstract class ConsoleAssetPages
             ringMat = FinaleTransparentMaterial(new Color(0.3f, 1f, 0.35f, 0.5f), true);
 
             // The band texture turns the flat disc into an actual
-            // wavefront: bright ring, transparent middle.
+            // wavefront: bright ring, transparent middle - and the
+            // ring itself is torn, never a perfect circle.
             if (ringMat != null)
             {
-                ringMat.mainTexture = GetShockwaveTexture();
+                ringMat.mainTexture = Bfg10kRingTexture();
                 SetFxMaterial(ringRenderer, ringMat);
             }
             else
@@ -15325,6 +18211,44 @@ public abstract class ConsoleAssetPages
             ring = null;
         }
 
+        // The SECOND wavefront: a wider, whiter torn band trailing
+        // the first out of the mouth - two beats of shock instead
+        // of one, which is what sells the discharge as a pressure
+        // event rather than a graphic. Same torn band texture, its
+        // own slower clock below.
+        GameObject ring2   = null;
+        Material  ring2Mat = null;
+
+        ring2 = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        Object.Destroy(ring2.GetComponent<Collider>());
+        ring2.name = "RIFTIX_Bfg10kRing2";
+        ring2.transform.position = from;
+        ring2.transform.rotation = Quaternion.FromToRotation(Vector3.up, front.normalized);
+        ring2.transform.localScale = new Vector3(5f, 1.2f, 5f);
+
+        Renderer ring2Renderer = ring2.GetComponent<Renderer>();
+
+        if (ring2Renderer != null)
+        {
+            ring2Mat = FinaleTransparentMaterial(new Color(0.75f, 1f, 0.8f, 0.4f), true);
+
+            if (ring2Mat != null)
+            {
+                ring2Mat.mainTexture = Bfg10kRingTexture();
+                SetFxMaterial(ring2Renderer, ring2Mat);
+            }
+            else
+            {
+                Object.Destroy(ring2);
+                ring2 = null;
+            }
+        }
+        else
+        {
+            Object.Destroy(ring2);
+            ring2 = null;
+        }
+
         // The mouth FLASH: the instant the shot leaves, a white-hot
         // additive ball at the muzzle swells and dies inside a
         // quarter of a second - the punctuation that makes the
@@ -15332,7 +18256,10 @@ public abstract class ConsoleAssetPages
         GameObject flash   = null;
         Material  flashMat = null;
 
-        flash = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        // Soft glow billboard, not a hard sphere: the reference
+        // fires into a full whiteout, and a solid ball with a
+        // crisp silhouette reads as a primitive, not as light.
+        flash = GameObject.CreatePrimitive(PrimitiveType.Quad);
         Object.Destroy(flash.GetComponent<Collider>());
         flash.name = "RIFTIX_Bfg10kFlash";
         flash.transform.position = from;
@@ -15341,10 +18268,13 @@ public abstract class ConsoleAssetPages
 
         if (flashRenderer != null)
         {
-            flashMat = FinaleTransparentMaterial(new Color(0.85f, 1f, 0.9f, 0.95f), true);
+            flashMat = FinaleTransparentMaterial(new Color(1f, 1f, 1f, 0.95f), true);
 
             if (flashMat != null)
+            {
+                flashMat.mainTexture = Bfg10kGlowTexture();
                 SetFxMaterial(flashRenderer, flashMat);
+            }
             else
             {
                 Object.Destroy(flash);
@@ -15361,6 +18291,7 @@ public abstract class ConsoleAssetPages
         // hit - green shockwave over the target, white sparks after.
         GameObject impact    = null;
         Material  impactMat  = null;
+        Quaternion impactBase = Quaternion.identity;
         GameObject echo      = null;
         Material  echoMat    = null;
 
@@ -15400,9 +18331,10 @@ public abstract class ConsoleAssetPages
             {
                 echoMat = FinaleTransparentMaterial(new Color(0.8f, 1f, 0.85f, 0.8f), true);
 
-                // Same wavefront band as the muzzle's blast front.
+                // Torn wavefront band, same family as the muzzle's
+                // blast front - never a stamped circle.
                 if (echoMat != null)
-                    echoMat.mainTexture = GetShockwaveTexture();
+                    echoMat.mainTexture = Bfg10kRingTexture();
 
                 if (echoMat != null)
                     SetFxMaterial(echoRenderer, echoMat);
@@ -15429,6 +18361,7 @@ public abstract class ConsoleAssetPages
             impact.name = "RIFTIX_Bfg10kImpactRing";
             impact.transform.position   = to + front.normalized * 0.6f;
             impact.transform.rotation   = Quaternion.FromToRotation(Vector3.up, front.normalized);
+            impactBase = impact.transform.rotation;
 
             Renderer impactRenderer = impact.GetComponent<Renderer>();
 
@@ -15436,10 +18369,10 @@ public abstract class ConsoleAssetPages
             {
                 impactMat = FinaleTransparentMaterial(new Color(0.7f, 1f, 0.7f, 0.6f), true);
 
-                // The wall shock reads as a ring biting INTO the
-                // surface, not a painted disc.
+                // The torn splash: a filled blob ripped at the rim,
+                // never a painted disc.
                 if (impactMat != null)
-                    impactMat.mainTexture = GetShockwaveTexture();
+                    impactMat.mainTexture = Bfg10kSplatterTexture();
 
                 if (impactMat != null)
                     SetFxMaterial(impactRenderer, impactMat);
@@ -15506,11 +18439,12 @@ public abstract class ConsoleAssetPages
         // beat after the shot leaves, swelling slightly as it cools
         // and gone inside a second and a quarter - the gun reads as
         // having DISCHARGED rather than switched off.
-        GameObject after       = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        GameObject after       = GameObject.CreatePrimitive(PrimitiveType.Quad);
         Object.Destroy(after.GetComponent<Collider>());
         after.name = "RIFTIX_Bfg10kAfter";
         after.transform.position   = from;
-        after.transform.localScale = Vector3.one * (Bfg10kShotGlow * 1.6f);
+        after.transform.localScale = new Vector3(
+                Bfg10kShotGlow * 1.6f, Bfg10kShotGlow * 1.6f, 1f);
 
         Material afterMat = null;
         Renderer afterRenderer = after.GetComponent<Renderer>();
@@ -15520,13 +18454,21 @@ public abstract class ConsoleAssetPages
             afterMat = FinaleTransparentMaterial(new Color(0.6f, 1f, 0.6f, 0.55f), true);
 
             if (afterMat != null)
+            {
+                afterMat.mainTexture = Bfg10kGlowTexture();
                 SetFxMaterial(afterRenderer, afterMat);
+            }
             else
             {
                 Object.Destroy(after);
                 after = null;
             }
         }
+
+        // The afterglow: born with this shot, ticked by the loop
+        // below on the fire's own clock, gone with the gun or with
+        // its two seconds - whichever comes first.
+        Bfg10kAfterBuild();
 
         TrackBfg10kFx(beam);
 
@@ -15541,6 +18483,12 @@ public abstract class ConsoleAssetPages
 
         if (ring != null)
             TrackBfg10kFx(ring);
+
+        if (ring2 != null)
+            TrackBfg10kFx(ring2);
+
+        if (burst != null)
+            TrackBfg10kFx(burst);
 
         float born = Time.time;
         float fleckNext = Time.time + 0.1f;
@@ -15558,7 +18506,7 @@ public abstract class ConsoleAssetPages
                 // long beam. Slow ORGANIC breath only - Perlin, so
                 // the width wanders like live current instead of
                 // ticking on a sine.
-                float crackle = 1f + 0.10f *
+                float crackle = 1f + 0.24f *
                         (Mathf.PerlinNoise(Time.time * 4.5f, 7.7f) - 0.5f);
 
                 // Fast brightness flicker over the width breath -
@@ -15566,6 +18514,17 @@ public abstract class ConsoleAssetPages
                 // reads as a texture pasted on the scene.
                 float flick = 0.82f + 0.18f *
                         Mathf.PerlinNoise(Time.time * 16f, 3.3f);
+
+                // The tube never holds a constant width: X and Y
+                // breathe on separate, slow clocks and the line
+                // rolls about its own axis, so the cross-section is
+                // a live ellipse instead of a dead-straight
+                // cylinder.
+                float wobX = 1f + 0.30f *
+                        (Mathf.PerlinNoise(Time.time * 3.9f, 4.7f) - 0.5f);
+                float wobY = 1f + 0.30f *
+                        (Mathf.PerlinNoise(Time.time * 3.1f, 31.2f) - 0.5f);
+                float beamRoll = Mathf.PerlinNoise(Time.time * 2.3f, 77.5f) * 360f;
 
                 // The eye, resolved ONCE per frame for every
                 // billboard below - Camera.main is not free and the
@@ -15578,11 +18537,13 @@ public abstract class ConsoleAssetPages
                 Bfg10kScroll(sheathMat, 0.9f);
 
                 beam.transform.position = from + span * 0.5f;
-                beam.transform.rotation = Quaternion.LookRotation(span / length);
+                beam.transform.rotation = Quaternion.LookRotation(span / length) *
+                        Quaternion.Euler(0f, 0f, beamRoll);
 
                 if (glow != null)
                 {
                     Bfg10kSizeGlow(glow.transform, Bfg10kShotGlow * crackle, length);
+                    Bfg10kWobbleGlow(glow.transform, wobX, wobY);
                 }
 
                 // Never solid green from in here: the sheath fades
@@ -15597,6 +18558,7 @@ public abstract class ConsoleAssetPages
                 {
                     Bfg10kSizeGlow(glowIn.transform,
                             Bfg10kShotGlow * 0.6f * crackle, length);
+                    Bfg10kWobbleGlow(glowIn.transform, wobY, wobX);
                 }
 
                 if (innerMat != null)
@@ -15620,7 +18582,7 @@ public abstract class ConsoleAssetPages
 
                         float ox = Mathf.PerlinNoise(snap * 1.7f, i * 13.1f) - 0.5f;
                         float oy = Mathf.PerlinNoise(snap * 1.7f + 50f, i * 13.1f) - 0.5f;
-                        float side = Bfg10kShotGlow * crackle * 0.16f;
+                        float side = Bfg10kShotGlow * crackle * 0.30f;
 
                         knots[i].transform.localPosition = new Vector3(
                                 ox * side, oy * side,
@@ -15669,9 +18631,27 @@ public abstract class ConsoleAssetPages
                 if (flare != null)
                 {
                     // The wall entry point breathing while the beam
-                    // burns into it.
+                    // burns into it - elliptical and wandering, never
+                    // a round dot, and billboarded onto the eye so it
+                    // never shows a quad edge.
                     float breathe = 1f + 0.25f * Mathf.Sin(Time.time * 14f);
-                    flare.transform.localScale = Vector3.one * (3.2f * Bfg10kScale * breathe);
+                    float f1 = breathe *
+                            (1f + 0.18f * (Mathf.PerlinNoise(Time.time * 9.7f, 51.3f) - 0.5f));
+                    float f2 = breathe *
+                            (1f + 0.18f * (Mathf.PerlinNoise(Time.time * 8.3f, 77.9f) - 0.5f));
+
+                    flare.transform.localScale = new Vector3(
+                            3.2f * Bfg10kScale * f1,
+                            3.2f * Bfg10kScale * f2, 1f);
+
+                    if (Bfg10kEye(out Vector3 flareEye))
+                    {
+                        Vector3 toEye = flareEye - flare.transform.position;
+
+                        if (toEye.sqrMagnitude > 0.0001f)
+                            flare.transform.rotation =
+                                    Quaternion.LookRotation(toEye.normalized);
+                    }
                 }
 
                 if (flareMat != null)
@@ -15715,12 +18695,87 @@ public abstract class ConsoleAssetPages
                             (2.5f + 1.5f * Mathf.PerlinNoise(Time.time * 26f, 7.4f)) * Bfg10kScale;
                 }
 
+                // The hit burst: rays flare out of the impact point
+                // and die inside three quarters of a second.
+                if (burst != null)
+                {
+                    float bage = (Time.time - born) / 0.75f;
+
+                    if (bage >= 1f)
+                    {
+                        bfg10kBeams.Remove(burst);
+                        Object.Destroy(burst);
+
+                        // Materials die AFTER their renderers: kill
+                        // them first and the rays spend a frame
+                        // sampling a destroyed texture.
+                        if (rayMat != null)
+                        {
+                            for (int i = 0; i < rayMat.Length; i++)
+                                if (rayMat[i] != null)
+                                    Object.Destroy(rayMat[i]);
+                        }
+
+                        burst  = null;
+                        rays   = null;
+                        rayMat = null;
+                    }
+                    else
+                    {
+                        if (Bfg10kEye(out Vector3 burstEye))
+                        {
+                            Vector3 toEye = burstEye - burst.transform.position;
+
+                            if (toEye.sqrMagnitude > 0.0001f)
+                                burst.transform.rotation =
+                                        Quaternion.LookRotation(toEye.normalized);
+                        }
+
+                        float grow = 1f - (1f - bage) * (1f - bage);
+                        float len  = Mathf.Lerp(6f, 34f, grow);
+                        float a    = 0.95f * (1f - bage * bage);
+
+                        if (rays != null)
+                        {
+                            for (int i = 0; i < rays.Length; i++)
+                            {
+                                if (rays[i] == null)
+                                    continue;
+
+                                float jitter = 0.55f + 0.45f *
+                                        Mathf.PerlinNoise(i * 7.7f, 2.3f);
+                                float rlen = len * jitter;
+
+                                Vector3 rdir =
+                                        rays[i].transform.localRotation * Vector3.up;
+
+                                // Per-ray width: a fan where every
+                                // streak is the same thickness is a
+                                // stamped star.
+                                float wj = 0.6f + 0.8f *
+                                        Mathf.PerlinNoise(i * 4.1f, 5.5f);
+
+                                rays[i].transform.localPosition = rdir * (rlen * 0.5f);
+                                rays[i].transform.localScale =
+                                        new Vector3(rlen * 0.05f * wj, rlen, 1f);
+
+                                if (rayMat != null && rayMat[i] != null)
+                                {
+                                    rayMat[i].color = new Color(0.85f, 1f, 0.88f,
+                                            a * (0.55f + 0.45f *
+                                                Mathf.PerlinNoise(i * 3.1f, 9.4f)));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (flash != null)
                 {
-                    // Swell hard, coast, and be gone: a quarter of
-                    // a second of white-hot muzzle bloom, then the
-                    // beam owns the frame on its own.
-                    float fage = (Time.time - born) / 0.28f;
+                    // Snaps open, coasts, gone: a third of a second
+                    // of white-hot muzzle bloom - the reference's
+                    // whiteout beat when the shot leaves.
+                    float fage = (Time.time - born) / 0.32f;
 
                     if (fage >= 1f)
                     {
@@ -15730,17 +18785,32 @@ public abstract class ConsoleAssetPages
                     }
                     else
                     {
-                        float ease = 1f - (1f - fage) * (1f - fage);
+                        float ease = Mathf.Sqrt(fage);
                         float size = Mathf.Lerp(
-                                Bfg10kShotGlow * 1.4f, Bfg10kShotGlow * 5.5f, ease);
+                                Bfg10kShotGlow * 2.2f, Bfg10kShotGlow * 7f, ease);
 
                         flash.transform.localScale = Vector3.one * size;
 
+                        // Billboard onto the eye.
+                        if (Bfg10kEye(out Vector3 flashEye))
+                        {
+                            Vector3 toEye = flashEye - flash.transform.position;
+
+                            if (toEye.sqrMagnitude > 0.0001f)
+                                flash.transform.rotation =
+                                        Quaternion.LookRotation(toEye.normalized);
+                        }
+
                         if (flashMat != null)
                         {
-                            Bfg10kFadeSheath(flashMat, from, from,
-                                    flash.transform.lossyScale.x * 0.5f,
-                                    0.95f * (1f - fage));
+                            // NO camera fade here, on purpose: the
+                            // fade zeroes alpha within one width of
+                            // the eye and the muzzle is ALWAYS
+                            // within one width, so the whiteout
+                            // never happened up close. This dies on
+                            // its own clock instead.
+                            flashMat.color = new Color(1f, 1f, 1f,
+                                    0.98f * (1f - fage * fage));
                         }
                     }
                 }
@@ -15776,6 +18846,36 @@ public abstract class ConsoleAssetPages
                             Bfg10kFadeSheath(ringMat,
                                     ring.transform.position, ring.transform.position,
                                     ringSpan * 0.5f, 0.45f * (1f - age));
+                        }
+                    }
+                }
+
+                // The trailing wave: same departure a beat later
+                // and wider, so the mouth throws TWO torn bands -
+                // the second catching up as the first thins out.
+                if (ring2 != null)
+                {
+                    float age2 = (Time.time - born - 0.14f) / 1.05f;
+
+                    if (age2 >= 1f)
+                    {
+                        bfg10kBeams.Remove(ring2);
+                        Object.Destroy(ring2);
+                        ring2 = null;
+                    }
+                    else if (age2 >= 0f)
+                    {
+                        float ring2Span = Mathf.Lerp(5f, 62f,
+                                1f - (1f - age2) * (1f - age2));
+
+                        ring2.transform.localScale =
+                                new Vector3(ring2Span, 1.2f, ring2Span);
+
+                        if (ring2Mat != null)
+                        {
+                            Bfg10kFadeSheath(ring2Mat,
+                                    ring2.transform.position, ring2.transform.position,
+                                    ring2Span * 0.5f, 0.34f * (1f - age2));
                         }
                     }
                 }
@@ -15849,7 +18949,16 @@ public abstract class ConsoleAssetPages
                         float push = 1f - (1f - shock) * (1f - shock);
                         float r    = Mathf.Lerp(1.5f, 6f * Bfg10kScale, push);
 
-                        impact.transform.localScale = new Vector3(r * 2f, 0.4f, r * 2f);
+                        // Never a clean disc: the splash stretches on
+                        // two separate clocks and spins in the wall
+                        // plane, so no two frames show the same blob.
+                        float w1 = 1f + 0.26f * (Mathf.PerlinNoise(Time.time * 6.1f, 14.9f) - 0.5f);
+                        float w2 = 1f + 0.26f * (Mathf.PerlinNoise(Time.time * 5.3f, 41.2f) - 0.5f);
+
+                        impact.transform.localScale =
+                                new Vector3(r * 2f * w1, 0.4f, r * 2f * w2);
+                        impact.transform.rotation =
+                                impactBase * Quaternion.Euler(0f, Time.time * 55f, 0f);
 
                         if (impactMat != null)
                         {
@@ -15907,8 +19016,23 @@ public abstract class ConsoleAssetPages
                     }
                     else
                     {
-                        after.transform.localScale =
-                                Vector3.one * (Bfg10kShotGlow * (1.6f + 0.8f * cool));
+                        float afterS = Bfg10kShotGlow * (1.6f + 0.8f * cool);
+
+                        // Elliptical and wandering - never a round
+                        // dot - and billboarded onto the eye.
+                        after.transform.localScale = new Vector3(
+                                afterS * (1f + 0.2f * (Mathf.PerlinNoise(Time.time * 7.9f, 63.1f) - 0.5f)),
+                                afterS * (1f + 0.2f * (Mathf.PerlinNoise(Time.time * 6.7f, 91.4f) - 0.5f)),
+                                1f);
+
+                        if (Bfg10kEye(out Vector3 afterEye))
+                        {
+                            Vector3 toEye = afterEye - after.transform.position;
+
+                            if (toEye.sqrMagnitude > 0.0001f)
+                                after.transform.rotation =
+                                        Quaternion.LookRotation(toEye.normalized);
+                        }
 
                         if (afterMat != null)
                         {
@@ -15918,6 +19042,12 @@ public abstract class ConsoleAssetPages
                     }
                 }
             }
+
+            // The afterglow's own frame: swell, cool and haze on the
+            // fire's clock. Self-clearing the instant the two seconds
+            // are up, so nothing is left frozen mid-fade for the
+            // second and a half the beam still has to burn.
+            Bfg10kAfterTick();
 
             yield return null;
         }
@@ -15945,6 +19075,12 @@ public abstract class ConsoleAssetPages
             Object.Destroy(ring);
         }
 
+        if (ring2 != null)
+        {
+            bfg10kBeams.Remove(ring2);
+            Object.Destroy(ring2);
+        }
+
         if (impact != null)
         {
             bfg10kBeams.Remove(impact);
@@ -15963,6 +19099,13 @@ public abstract class ConsoleAssetPages
             Object.Destroy(after);
         }
 
+        // The residue dies with the shot too. Normally the tick
+        // cleared it two seconds in; this catches the early exits -
+        // gun despawned mid-shot, beam swept out from under the
+        // loop - so nothing outlives the shot that made it, materials
+        // included.
+        Bfg10kAfterClear();
+
         // The materials were born with this shot; take them with it
         // so repeated firings do not pile detached materials up in
         // the scene.
@@ -15972,6 +19115,9 @@ public abstract class ConsoleAssetPages
         if (echoMat != null)
             Object.Destroy(echoMat);
 
+        if (ring2Mat != null)
+            Object.Destroy(ring2Mat);
+
         if (afterMat != null)
             Object.Destroy(afterMat);
 
@@ -15980,6 +19126,1211 @@ public abstract class ConsoleAssetPages
             if (fleckMat[i] != null)
                 Object.Destroy(fleckMat[i]);
         }
+    }
+
+    // The AFTERGLOW the shot leaves behind: a white-hot ball swelling
+    // out of the mouth, a green haze hanging in front of the barrel,
+    // and a pale halo on the muzzle lip - born with the shot, ticked
+    // by its loop, gone the moment the clock runs out or the gun
+    // dies. The three pieces are children of the GUN, so a gun that
+    // despawns takes its residue with it; they are deliberately NOT
+    // on the beam list, because that list is the room's own FX sweep
+    // and this glow belongs to the shot's clock alone.
+    private static void Bfg10kAfterBuild()
+    {
+        // A second shot never stacks on the first: whatever is left
+        // of the old residue goes before the new one is born.
+        Bfg10kAfterClear();
+
+        if (!Alive(bfg10kAssetId))
+            return;
+
+        Transform gun = GTConsole.ConsoleAssets[bfg10kAssetId].AssetObject.transform;
+
+        bfg10kAfterBorn = Time.time;
+
+        // The white ball: the bang itself - additive, soft-edged,
+        // swelling out across the mouth over the first half second.
+        bfg10kAfterBall = Bfg10kAfterQuad("RIFTIX_Bfg10kAfterBall", gun,
+                new Color(1f, 1f, 0.96f, 1f), Bfg10kGlowTexture(), out bfg10kAfterBallMat);
+
+        // The haze: the blast's breath, hung a little way FORWARD of
+        // the barrel so it reads as what the shot left in the room
+        // instead of another glow glued to the gun. Boiling glow
+        // frames keep it churning rather than sitting still.
+        bfg10kAfterMist = Bfg10kAfterQuad("RIFTIX_Bfg10kAfterMist", gun,
+                new Color(0.42f, 1f, 0.5f, 0.4f), Bfg10kGlowFrames()[0], out bfg10kAfterMistMat);
+
+        // The halo: the muzzle lip itself, still warm after the ball
+        // has gone - the last piece of residue to fade, so the gun
+        // reads as having DISCHARGED rather than switched off.
+        bfg10kAfterLip = Bfg10kAfterQuad("RIFTIX_Bfg10kAfterLip", gun,
+                new Color(0.8f, 1f, 0.85f, 0.5f), Bfg10kGlowTexture(), out bfg10kAfterLipMat);
+    }
+
+    // One residue quad: transparent, additive, soft-edged, parented
+    // to the gun so aim changes and despawns carry it. A missing
+    // renderer or material destroys the quad and returns null, so
+    // every caller skips the whole piece instead of drawing a raw
+    // white square at the mouth.
+    private static GameObject Bfg10kAfterQuad(string name, Transform gun,
+            Color tint, Texture texture, out Material mat)
+    {
+        mat = null;
+
+        GameObject quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(quad.GetComponent<Collider>());
+        quad.name = name;
+        quad.transform.SetParent(gun, false);
+
+        Renderer renderer = quad.GetComponent<Renderer>();
+        mat = renderer != null ? FinaleTransparentMaterial(tint, true) : null;
+
+        if (mat == null)
+        {
+            Object.Destroy(quad);
+            return null;
+        }
+
+        mat.mainTexture = texture;
+        SetFxMaterial(renderer, mat);
+
+        return quad;
+    }
+
+    // One frame of the residue, on the SHOT's own clock: the ball
+    // swells and cools, the haze holds then bleeds out, the lip
+    // fades last. The instant the two seconds are up (or the gun is
+    // gone) the whole lot is destroyed HERE rather than at the
+    // loop's end, so nothing is left frozen mid-fade for the second
+    // and a half the beam still has to burn. Self-nulling: after
+    // the clear every later tick falls straight through the born
+    // guard at the top.
+    private static void Bfg10kAfterTick()
+    {
+        if (bfg10kAfterBorn <= 0f)
+            return;
+
+        float age = Time.time - bfg10kAfterBorn;
+
+        if (!Alive(bfg10kAssetId) || age >= Bfg10kAfterLife)
+        {
+            Bfg10kAfterClear();
+            return;
+        }
+
+        Transform gun = GTConsole.ConsoleAssets[bfg10kAssetId].AssetObject.transform;
+
+        // The mouth, found the way Fire finds it: the built Muzzle
+        // child when the prefab has one, the authored fallback point
+        // down the barrel when it does not. Re-found every frame so
+        // a turn of the aim carries the residue with the barrel
+        // instead of leaving it hanging where the shot began.
+        Transform muzzleChild = gun.Find("Muzzle");
+        Vector3 mouth = muzzleChild != null
+                                 ? muzzleChild.position
+                                 : gun.TransformPoint(0f, 0f, Bfg10kMuzzleFallback);
+
+        // The white ball: white-hot at the instant of the fire, half
+        // cooled by a third of a second, gone at one point four - a
+        // fast bleed, because a bang that holds its brightness reads
+        // as a lamp switching on rather than a blast going out.
+        float cool  = 1f - Mathf.Clamp01(age / 1.4f);
+        float heat  = cool * cool;
+        float swell = Mathf.Clamp01(age / Bfg10kAfterGrow);
+
+        if (bfg10kAfterBall != null)
+        {
+            float r = Mathf.Lerp(Bfg10kAfterBallMax * 0.3f, Bfg10kAfterBallMax, swell);
+
+            // Never a clean circle: two independent noise walks widen
+            // and thin it frame by frame, so no two frames show the
+            // same blob - the same trick as the mouth's own afterglow.
+            float w1 = 1f + 0.18f * (Mathf.PerlinNoise(Time.time * 7.9f, 63.1f) - 0.5f);
+            float w2 = 1f + 0.18f * (Mathf.PerlinNoise(Time.time * 6.7f, 91.4f) - 0.5f);
+
+            bfg10kAfterBall.transform.position   = mouth;
+            bfg10kAfterBall.transform.localScale = new Vector3(r * w1, r * w2, 1f);
+
+            Bfg10kAfterFace(bfg10kAfterBall);
+        }
+
+        if (bfg10kAfterBallMat != null)
+            bfg10kAfterBallMat.color = new Color(1f, 1f, 0.96f, heat);
+
+        // The haze: holds flat for the first second - the room needs
+        // time to SEE what the shot left in the air - then bleeds
+        // out over the second, and drifts no further forward than
+        // its own reach, so it settles instead of travelling.
+        float haze = age < 1f
+                             ? 0.4f
+                             : 0.4f * (1f - Mathf.SmoothStep(0f, 1f,
+                                     (age - 1f) / (Bfg10kAfterLife - 1f)));
+
+        if (bfg10kAfterMist != null)
+        {
+            Vector3 at = mouth + gun.forward * (Bfg10kAfterMistOut * swell);
+
+            float m1 = 1f + 0.22f * (Mathf.PerlinNoise(Time.time * 5.3f, 17.7f) - 0.5f);
+            float m2 = 1f + 0.22f * (Mathf.PerlinNoise(Time.time * 4.1f, 51.2f) - 0.5f);
+
+            bfg10kAfterMist.transform.position   = at;
+            bfg10kAfterMist.transform.localScale = new Vector3(
+                    Bfg10kAfterMistWide * m1, Bfg10kAfterMistWide * m2, 1f);
+
+            Bfg10kAfterFace(bfg10kAfterMist);
+        }
+
+        if (bfg10kAfterMistMat != null)
+        {
+            Bfg10kBoil(bfg10kAfterMistMat, Bfg10kGlowFrames());
+            bfg10kAfterMistMat.color = new Color(0.42f, 1f, 0.5f, haze);
+        }
+
+        // The lip: rides the whole two seconds on a slow ease, so it
+        // is the last piece of residue still showing when the clock
+        // runs out - the barrel visibly warm to the very end.
+        float lipA = 0.5f * (1f - Mathf.SmoothStep(0f, 1f, age / Bfg10kAfterLife));
+
+        if (bfg10kAfterLip != null)
+        {
+            // An ellipse that leans and counter-leans on its own
+            // noise: the halo breathes instead of sitting as a disc.
+            float lw = 1f + 0.14f * (Mathf.PerlinNoise(Time.time * 6.3f, 29.5f) - 0.5f);
+
+            bfg10kAfterLip.transform.position   = mouth;
+            bfg10kAfterLip.transform.localScale = new Vector3(
+                    Bfg10kAfterLipWide * lw,
+                    Bfg10kAfterLipWide / Mathf.Max(0.5f, lw), 1f);
+
+            Bfg10kAfterFace(bfg10kAfterLip);
+        }
+
+        if (bfg10kAfterLipMat != null)
+            bfg10kAfterLipMat.color = new Color(0.8f, 1f, 0.85f, lipA);
+    }
+
+    // Turn one residue quad to face the eye - the same billboard the
+    // halo, streaks and mouth afterglow use, and the same guard: no
+    // eye found, keep whatever face the quad already had.
+    private static void Bfg10kAfterFace(GameObject quad)
+    {
+        if (quad == null || !Bfg10kEye(out Vector3 eye))
+            return;
+
+        Vector3 toEye = eye - quad.transform.position;
+
+        if (toEye.sqrMagnitude > 0.0001f)
+            quad.transform.rotation = Quaternion.LookRotation(toEye.normalized);
+    }
+
+    // The residue's own end: objects and their materials together,
+    // fields nulled so the next tick falls through and the next
+    // shot starts clean. Safe to call at any time - the shot calls
+    // it again on its way out in case an early exit (gun despawned
+    // mid-shot) got here first, and a second call is a no-op.
+    private static void Bfg10kAfterClear()
+    {
+        if (bfg10kAfterBall != null)
+            Object.Destroy(bfg10kAfterBall);
+
+        if (bfg10kAfterMist != null)
+            Object.Destroy(bfg10kAfterMist);
+
+        if (bfg10kAfterLip != null)
+            Object.Destroy(bfg10kAfterLip);
+
+        if (bfg10kAfterBallMat != null)
+            Object.Destroy(bfg10kAfterBallMat);
+
+        if (bfg10kAfterMistMat != null)
+            Object.Destroy(bfg10kAfterMistMat);
+
+        if (bfg10kAfterLipMat != null)
+            Object.Destroy(bfg10kAfterLipMat);
+
+        bfg10kAfterBall    = null;
+        bfg10kAfterMist    = null;
+        bfg10kAfterLip     = null;
+        bfg10kAfterBallMat = null;
+        bfg10kAfterMistMat = null;
+        bfg10kAfterLipMat  = null;
+        bfg10kAfterBorn    = 0f;
+    }
+
+    // The CHARGE corona, born with the press: ten soft glow blobs
+    // parented to the orb so they ride the mouth and die with the
+    // charge, each built through the residue's own quad factory (a
+    // missing renderer or material skips that blob instead of
+    // drawing a raw white square at the muzzle). The ring itself is
+    // only assembled here - where it sits, how fast it turns and
+    // how bright it burns are all animated in Bfg10kChargeFX.
+    private static void Bfg10kChargeCorona()
+    {
+        // A second charge never stacks on the first.
+        Bfg10kCoronaClear();
+
+        if (bfg10kOrb == null)
+            return;
+
+        bfg10kCorona      = new GameObject[Bfg10kCoronaCount];
+        bfg10kCoronaMat   = new Material[Bfg10kCoronaCount];
+        bfg10kCoronaSpin  = 0f;
+        bfg10kCrackleNext = Time.time + 0.3f;
+
+        for (int i = 0; i < Bfg10kCoronaCount; i++)
+        {
+            bfg10kCorona[i] = Bfg10kAfterQuad("RIFTIX_Bfg10kCorona",
+                    bfg10kOrb.transform, new Color(0.6f, 1f, 0.65f, 0.5f),
+                    Bfg10kGlowTexture(), out bfg10kCoronaMat[i]);
+        }
+    }
+
+    // One frame of the corona and its crackle, beside GrowOrb for
+    // every second of the ten: the ring widens out of the ball and
+    // spins faster as the charge climbs, every blob wobbles on its
+    // own noise so the circle churns instead of reading as beads on
+    // a wire, and spark pops jump off the ball's surface at a rate
+    // that goes from one every three quarters of a second to six a
+    // second by the end - the last moments visibly come apart.
+    private static void Bfg10kChargeFX(float t)
+    {
+        float k = Mathf.Clamp01(t);
+
+        bfg10kCoronaSpin += Time.deltaTime * Mathf.Lerp(0.55f, 3.2f, k);
+
+        // The crackle: thrown from the ball's own surface, so the
+        // pops ride the swell outward instead of staying glued to
+        // the muzzle while the orb grows away from them.
+        if (bfg10kOrb != null && Time.time >= bfg10kCrackleNext)
+        {
+            bfg10kCrackleNext = Time.time + Mathf.Lerp(0.75f, 0.16f, k);
+
+            float ballR = bfg10kOrb.transform.lossyScale.x * 0.5f;
+            Vector3 at  = bfg10kOrb.transform.position +
+                          UnityEngine.Random.onUnitSphere * ballR;
+
+            BfgParticleCloud(at, 14, new Color(0.8f, 1f, 0.85f, 0.9f),
+                    new ParticleSystem.MinMaxCurve(5f * Bfg10kScale, 13f * Bfg10kScale),
+                    new ParticleSystem.MinMaxCurve(0.10f * Bfg10kScale, 0.34f * Bfg10kScale),
+                    0.55f, 1.1f, false);
+        }
+
+        if (bfg10kCorona == null || bfg10kOrb == null)
+            return;
+
+        // Positions and widths are LOCAL to the orb, and the orb's
+        // own swell multiplies them - divide the world metres back
+        // out of the lossy scale exactly as the inbound streaks do,
+        // or the 4.8x swell would drag the ring out to a hundred
+        // metres by the last second.
+        float guard  = Mathf.Max(0.05f, bfg10kOrb.transform.lossyScale.x);
+        float radius = Mathf.Lerp(Bfg10kCoronaIn, Bfg10kCoronaOut, k) / guard;
+        float blob   = Mathf.Lerp(Bfg10kCoronaIn * 0.34f, Bfg10kCoronaBlob, k) / guard;
+        float alpha  = Mathf.Lerp(0.18f, 0.8f, k);
+
+        for (int i = 0; i < bfg10kCorona.Length; i++)
+        {
+            GameObject piece = bfg10kCorona[i];
+
+            if (piece == null)
+                continue;
+
+            float ang = bfg10kCoronaSpin +
+                        i * (Mathf.PI * 2f / bfg10kCorona.Length);
+
+            float w = 1f + 0.2f * (Mathf.PerlinNoise(Time.time * 5.1f, i * 13.7f) - 0.5f);
+
+            piece.transform.localPosition =
+                    new Vector3(Mathf.Cos(ang), Mathf.Sin(ang), 0f) * (radius * w);
+            piece.transform.localScale =
+                    new Vector3(blob * w, blob / Mathf.Max(0.4f, w), 1f);
+
+            // Billboard onto the eye every frame: the ring keeps its
+            // circle in the muzzle's plane while each blob turns to
+            // face the viewer, so it reads as a ring from ANY angle
+            // instead of vanishing edge-on when seen from the side.
+            Bfg10kAfterFace(piece);
+        }
+
+        for (int i = 0; i < bfg10kCoronaMat.Length; i++)
+        {
+            if (bfg10kCoronaMat[i] == null)
+                continue;
+
+            float flick = 0.85f + 0.3f * Mathf.PerlinNoise(Time.time * 9f, i * 7.3f);
+
+            bfg10kCoronaMat[i].color =
+                    new Color(0.6f, 1f, 0.65f, Mathf.Clamp01(alpha * flick));
+        }
+    }
+
+    // The floor's own answer to the charge, animated on the charge
+    // clock. Two things happen here: the ground column's emission is
+    // ramped from a lazy trickle to a pillar, and a ring walks out
+    // across the floor on a fixed beat - the pressure wave you can
+    // watch arrive before the gun does. The cells above are driven
+    // from the tail so they fill one at a time instead of all at
+    // once. Everything is guarded on its own field, so a charge in a
+    // room with no floor (or a failed cell) simply skips that piece
+    // instead of throwing.
+    private static void Bfg10kChargeExtraFX(float t)
+    {
+        // --- the debris orbit: spins FASTER and tightens as the
+        // charge fills, so the last two seconds read as the whole
+        // ring being sucked in. Local to the orb, so the orb's own
+        // swell carries the radius out until the divide-by-scale
+        // below puts it back in metres - the same trick the corona
+        // uses, or a 4.8x ball would throw the shards a hundred
+        // metres out.
+        if (bfg10kOrbit != null && bfg10kOrb != null)
+        {
+            float guard = Mathf.Max(0.05f, bfg10kOrb.transform.lossyScale.x);
+
+            bfg10kOrbitSpin += Time.deltaTime * Mathf.Lerp(0.7f, 5.5f, t);
+
+            float radius = Mathf.Lerp(9.5f, 4.2f, t) / guard;
+            float chip   = Mathf.Lerp(1.9f, 1.1f, t) / guard;
+
+            for (int i = 0; i < bfg10kOrbit.Length; i++)
+            {
+                GameObject shard = bfg10kOrbit[i];
+
+                if (shard == null)
+                    continue;
+
+                // Ten shards, two interleaved rings tilted against
+                // each other, so the ring reads as a VOLUME instead
+                // of a flat collar seen edge-on.
+                float lane  = (i & 1) == 0 ? 1f : -1f;
+                float ang   = bfg10kOrbitSpin * lane +
+                              i * (Mathf.PI * 2f / bfg10kOrbit.Length);
+                float tilt  = 0.55f * lane;
+                float wob   = 1f + 0.35f *
+                        (Mathf.PerlinNoise(Time.time * 3.3f, i * 9.1f) - 0.5f);
+
+                Vector3 ringPos = new Vector3(Mathf.Cos(ang),
+                                              Mathf.Sin(ang) * Mathf.Cos(tilt),
+                                              Mathf.Sin(ang) * Mathf.Sin(tilt)) *
+                                  (radius * wob);
+
+                shard.transform.localPosition = ringPos;
+
+                float size = chip * (0.6f + 0.8f *
+                        Mathf.PerlinNoise(i * 5.7f, Time.time * 2.1f));
+
+                shard.transform.localScale = new Vector3(size, size * 0.7f, 1f);
+
+                // Tumble the chunk as it goes, then turn its face to
+                // the eye so it never disappears edge-on.
+                shard.transform.localRotation =
+                        Quaternion.Euler(0f, 0f, Time.time * 90f * lane + i * 37f);
+
+                Bfg10kAfterFace(shard);
+            }
+        }
+
+        // --- the FINISH: one hard white snap in the last beat, so
+        // the firing moment has a punctuation mark. A burst of white
+        // sparks off the ball, a floor ring thrown out flat, and a
+        // bright flash on the muzzle light - all of it over in a
+        // fraction of a second, right before the beam leaves.
+        if (!bfg10kSnapped && t >= 0.965f)
+        {
+            bfg10kSnapped = true;
+
+            if (bfg10kOrb != null)
+            {
+                BfgParticleCloud(bfg10kOrb.transform.position, 70,
+                        new Color(1f, 1f, 1f, 0.95f),
+                        new ParticleSystem.MinMaxCurve(14f, 34f),
+                        new ParticleSystem.MinMaxCurve(0.14f * Bfg10kScale,
+                                                       0.5f * Bfg10kScale),
+                        0.7f, 0.4f, false);
+            }
+
+            if (bfg10kPlaced)
+            {
+                CoroutineManager.Instance.StartCoroutine(
+                        Bfg10kShockwave(
+                                new Vector3(bfg10kPlantPos.x,
+                                            bfg10kGroundY + 0.4f,
+                                            bfg10kPlantPos.z),
+                                Vector3.up, 70f, 0.9f,
+                                new Color(1f, 1f, 1f, 0.9f), 0));
+            }
+        }
+
+        // --- the floor bolts: four arcs from the pool into the
+        // ball, alive only in the last third of the charge. They are
+        // world objects stretched between a FIXED floor point and
+        // the moving muzzle every frame - a child of either would
+        // tear itself apart the moment the aim moved - and they are
+        // killed by the alpha ramp, not by a clock of their own.
+        if (bfg10kBolt != null && bfg10kBoltMat != null && bfg10kOrb != null)
+        {
+            Vector3 ball = bfg10kOrb.transform.position;
+
+            float reach = Mathf.Clamp01((t - 0.62f) / 0.24f);
+            float flick = 0.55f + 0.45f * Mathf.PerlinNoise(Time.time * 22f, 3.7f);
+
+            bfg10kBoltMat.color = new Color(0.85f, 1f, 0.9f,
+                    Mathf.Clamp01(reach * flick * 0.95f));
+
+            for (int i = 0; i < bfg10kBolt.Length; i++)
+            {
+                GameObject bolt = bfg10kBolt[i];
+
+                if (bolt == null)
+                    continue;
+
+                // Each bolt bites the floor at its own spot around
+                // the pool and the ball at its own offset, so the
+                // four never overlap into one fat column.
+                float ang = i * (Mathf.PI * 2f / bfg10kBolt.Length) +
+                            Time.time * 0.6f;
+
+                Vector3 foot = new Vector3(
+                        bfg10kPlantPos.x + Mathf.Cos(ang) * 7.5f,
+                        bfg10kGroundY + 0.3f,
+                        bfg10kPlantPos.z + Mathf.Sin(ang) * 7.5f);
+
+                Vector3 head = ball + new Vector3(
+                        Mathf.Sin(Time.time * 9f + i * 2.1f) * 1.6f,
+                        Mathf.Cos(Time.time * 7.4f + i) * 1.6f,
+                        Mathf.Sin(Time.time * 8.2f + i * 1.3f) * 1.6f);
+
+                Vector3 span = head - foot;
+                float   len  = span.magnitude;
+
+                if (len < 0.01f)
+                    continue;
+
+                Vector3 axis = span / len;
+
+                bolt.transform.position = (foot + head) * 0.5f;
+
+                // Billboard the QUAD around its own long axis: the
+                // bolt always lies along the span AND always faces
+                // the eye, so it never goes edge-on and vanishes.
+                Vector3 toEye = Bfg10kEyeApprox() - bolt.transform.position;
+                Vector3 side  = Vector3.Cross(axis, toEye);
+
+                if (side.sqrMagnitude < 0.0001f)
+                    side = Vector3.Cross(axis, Vector3.up);
+
+                bolt.transform.rotation =
+                        Quaternion.LookRotation(side.normalized, axis);
+
+                // Width crackles, length follows the span: a torn
+                // strip rather than a clean line.
+                float width = Mathf.Lerp(0.55f, 1.9f, reach) *
+                              (0.6f + 0.8f * Mathf.PerlinNoise(
+                                      Time.time * 16f, i * 4.4f));
+
+                bolt.transform.localScale = new Vector3(width, len, 1f);
+            }
+        }
+
+        // --- the rising column: emission ramps hard with the clock,
+        // because the last second should look like the ground itself
+        // is being pulled into the gun.
+        if (bfg10kChargeRise != null)
+        {
+            ParticleSystem.EmissionModule emission = bfg10kChargeRise.emission;
+            emission.rateOverTime = Mathf.Lerp(6f, 130f, t * t);
+        }
+
+        // --- the floor waves: a ring every ~0.9s at first, closing
+        // to every 0.34s by the last second, each one launched flat
+        // on the floor at the plant and torn out by the shared ring
+        // texture. Zero blobs - a single quad - because this ring
+        // lives on the GROUND, not in a plane facing the eye.
+        if (bfg10kPlaced && Time.time >= bfg10kChargeWaveAt)
+        {
+            bfg10kChargeWaveAt = Time.time + Mathf.Lerp(0.9f, 0.34f, t);
+
+            Bfg10kShockwave(
+                    new Vector3(bfg10kPlantPos.x, bfg10kGroundY + 0.35f,
+                                bfg10kPlantPos.z),
+                    Vector3.up, Mathf.Lerp(9f, 44f, t),
+                    Mathf.Lerp(0.7f, 1.5f, t),
+                    new Color(0.45f, 1f, 0.5f, 0.9f), 0);
+        }
+
+        // --- the barrel cells fill tail-to-mouth on the charge
+        // clock. The LAST cell lights only in the final stretch, so
+        // a full row is the "about to fire" signal.
+        if (bfg10kCells == null || bfg10kCellsMat == null)
+            return;
+
+        for (int i = 0; i < bfg10kCells.Length; i++)
+        {
+            Material cellMat = bfg10kCellsMat[i];
+
+            if (cellMat == null)
+                continue;
+
+            float u = bfg10kCells.Length > 1
+                    ? i / (float)(bfg10kCells.Length - 1) : 0f;
+
+            // Each cell owns a slice of the clock, with a small
+            // overlap so the row reads as a sweep rather than nine
+            // separate pops.
+            float lit = Mathf.Clamp01((t - u * 0.86f) * 6f);
+
+            // A slow shimmer once lit, so a full row is alive.
+            float shimmer = lit > 0f
+                    ? 0.75f + 0.25f * Mathf.Sin(Time.time * 7f + i)
+                    : 0f;
+
+            cellMat.color = new Color(0.55f, 1f, 0.6f,
+                                      Mathf.Clamp01(lit * shimmer));
+        }
+    }
+
+    // The corona's own end: pieces and materials together, fields
+    // nulled so the next charge starts clean and the tick after a
+    // cancelled charge falls straight through. Safe to call at any
+    // time - the charge calls it on its way out, and a second call
+    // is a no-op.
+    private static void Bfg10kCoronaClear()
+    {
+        if (bfg10kCorona != null)
+        {
+            for (int i = 0; i < bfg10kCorona.Length; i++)
+            {
+                if (bfg10kCorona[i] != null)
+                    Object.Destroy(bfg10kCorona[i]);
+            }
+        }
+
+        if (bfg10kCoronaMat != null)
+        {
+            for (int i = 0; i < bfg10kCoronaMat.Length; i++)
+            {
+                if (bfg10kCoronaMat[i] != null)
+                    Object.Destroy(bfg10kCoronaMat[i]);
+            }
+        }
+
+        bfg10kCorona      = null;
+        bfg10kCoronaMat   = null;
+        bfg10kCoronaSpin  = 0f;
+        bfg10kCrackleNext = 0f;
+    }
+
+    // ---------------------------------------------------------------------
+    // IDLE - what the cannon does while it just STANDS there.
+    //
+    // Everything else on this page is born the moment a charge starts
+    // and dies with it, which left the planted gun as dead metal
+    // between shots: no light, no motion, nothing that says "armed".
+    // Three small things fix that - a glow on the mouth that breathes,
+    // an amber status lamp blinking at the tail, and a lazy vent of
+    // pale fumes drifting up off the base every couple of seconds.
+    //
+    // All of it rides the GUN (mouth and tail are local points on it),
+    // so aiming sweeps the lot with the barrel and a despawn takes it
+    // without a sweep of its own; the tick still clears explicitly so
+    // a charge - which owns the mouth - starts from nothing.
+    // ---------------------------------------------------------------------
+
+    private static Transform Bfg10kGun()
+    {
+        if (bfg10kAssetId < 0 || !Alive(bfg10kAssetId))
+            return null;
+
+        try
+        {
+            return GTConsole.ConsoleAssets[bfg10kAssetId].AssetObject.transform;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // The idle rig, built the first frame the gun stands and taken
+    // down by any path that ends it (charge, despawn, admin gone).
+    // Safe to call when nothing was ever built.
+    private static void Bfg10kIdleBuild(Transform gun)
+    {
+        Bfg10kIdleClear();
+
+        Transform muzzle = gun.Find("Muzzle");
+        Vector3 mouthLocal = muzzle != null
+                                     ? muzzle.localPosition
+                                     : Vector3.forward * Bfg10kMuzzleFallback;
+
+        // The mouth glow: a soft additive disc sitting just proud of
+        // the lip. It is the only thing on the gun that moves while
+        // it waits, so it is deliberately small - a pilot light, not
+        // a second charge orb.
+        GameObject mouth = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(mouth.GetComponent<Collider>());
+        mouth.name = "RIFTIX_Bfg10kIdleMouth";
+        mouth.transform.SetParent(gun, false);
+        mouth.transform.localPosition = mouthLocal + Vector3.forward * 0.6f;
+
+        Renderer mouthRenderer = mouth.GetComponent<Renderer>();
+        Material  mouthMat     = mouthRenderer != null
+                ? FinaleTransparentMaterial(new Color(0.35f, 1f, 0.45f, 0.4f), true)
+                : null;
+
+        if (mouthMat != null)
+        {
+            mouthMat.mainTexture = Bfg10kGlowTexture();
+            SetFxMaterial(mouthRenderer, mouthMat);
+
+            bfg10kIdleMouth    = mouth;
+            bfg10kIdleMouthMat = mouthMat;
+        }
+        else
+        {
+            Object.Destroy(mouth);
+        }
+
+        // The status lamp: one warm amber square at the tail, hard
+        // blink against the green. Amber because everything alive on
+        // this gun is green - the one colour that reads as "machine
+        // waiting" instead of "energy about to go".
+        GameObject lamp = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(lamp.GetComponent<Collider>());
+        lamp.name = "RIFTIX_Bfg10kIdleLamp";
+        lamp.transform.SetParent(gun, false);
+        lamp.transform.localPosition = new Vector3(1.6f, 2.4f, -Bfg10kMeshHalf * 0.82f);
+
+        Renderer lampRenderer = lamp.GetComponent<Renderer>();
+        Material  lampMat     = lampRenderer != null
+                ? FinaleTransparentMaterial(new Color(1f, 0.62f, 0.14f, 0.9f), true)
+                : null;
+
+        if (lampMat != null)
+        {
+            lampMat.mainTexture = Bfg10kGlowTexture();
+            SetFxMaterial(lampRenderer, lampMat);
+
+            bfg10kIdleLamp    = lamp;
+            bfg10kIdleLampMat = lampMat;
+        }
+        else
+        {
+            Object.Destroy(lamp);
+        }
+
+        bfg10kIdleBuilt     = true;
+        bfg10kIdleNextVent  = Time.time + 0.8f;
+
+        // The tail light: one real point light so the standing gun
+        // puts a faint green pool on the ground beside itself. Range
+        // kept modest - this is a lamp, not the fire - and it rides
+        // the gun, so aiming sweeps the pool with the barrel.
+        GameObject lampGo = new("RIFTIX_Bfg10kIdleLight");
+        lampGo.transform.SetParent(gun, false);
+        lampGo.transform.localPosition =
+                new Vector3(0f, 3f, -Bfg10kMeshHalf * 0.55f);
+
+        Light idleLight = lampGo.AddComponent<Light>();
+        idleLight.type      = LightType.Point;
+        idleLight.color     = new Color(0.4f, 1f, 0.5f);
+        idleLight.range     = 26f * Bfg10kScale;
+        idleLight.intensity = 1.6f;
+        idleLight.shadows   = LightShadows.None;
+
+        bfg10kIdleLight = idleLight;
+    }
+
+    // Take the idle rig down: objects first, then the materials they
+    // were given, then the flags - so a second call is a no-op and a
+    // charge that starts a frame later finds a clean muzzle.
+    private static void Bfg10kIdleClear()
+    {
+        if (bfg10kIdleMouth != null)
+            Object.Destroy(bfg10kIdleMouth);
+
+        if (bfg10kIdleLamp != null)
+            Object.Destroy(bfg10kIdleLamp);
+
+        if (bfg10kIdleLight != null)
+            Object.Destroy(bfg10kIdleLight.gameObject);
+
+        if (bfg10kIdleMouthMat != null)
+            Object.Destroy(bfg10kIdleMouthMat);
+
+        if (bfg10kIdleLampMat != null)
+            Object.Destroy(bfg10kIdleLampMat);
+
+        bfg10kIdleMouth     = null;
+        bfg10kIdleLamp      = null;
+        bfg10kIdleLight     = null;
+        bfg10kIdleMouthMat  = null;
+        bfg10kIdleLampMat   = null;
+        bfg10kIdleNextVent  = 0f;
+        bfg10kIdleBuilt     = false;
+    }
+
+    // One frame of the standing gun: build it if it is not up yet,
+    // breathe the mouth, blink the lamp, and vent on a lazy clock.
+    // Called from Bfg10kTick BEFORE the charge branch, and it stands
+    // itself down the moment a charge wants the mouth.
+    private static void Bfg10kIdleTick()
+    {
+        if (bfg10kCharging || bfg10kAssetId < 0 || !Alive(bfg10kAssetId))
+        {
+            if (bfg10kIdleBuilt)
+                Bfg10kIdleClear();
+
+            return;
+        }
+
+        Transform gun = Bfg10kGun();
+
+        if (gun == null)
+        {
+            if (bfg10kIdleBuilt)
+                Bfg10kIdleClear();
+
+            return;
+        }
+
+        if (!bfg10kIdleBuilt)
+            Bfg10kIdleBuild(gun);
+
+        // The breath: a slow sine on both alpha and size, so the
+        // mouth reads as something idling rather than a sticker. Two
+        // different periods keep it from looking like a metronome.
+        if (bfg10kIdleMouth != null && bfg10kIdleMouthMat != null)
+        {
+            float breath = Mathf.Sin(Time.time * 1.3f);
+            float sway   = Mathf.Sin(Time.time * 0.71f + 1.1f);
+
+            Bfg10kAfterFace(bfg10kIdleMouth);
+
+            bfg10kIdleMouth.transform.localScale =
+                    Vector3.one * (3.1f + 0.55f * breath);
+
+            bfg10kIdleMouthMat.color =
+                    new Color(0.35f, 1f, 0.45f,
+                              Mathf.Clamp01(0.30f + 0.16f * sway));
+        }
+
+        // The lamp: a hard blink with a long dark beat between, the
+        // way a machine's own status light behaves.
+        if (bfg10kIdleLamp != null && bfg10kIdleLampMat != null)
+        {
+            Bfg10kAfterFace(bfg10kIdleLamp);
+
+            float blink = Mathf.PingPong(Time.time * 0.85f, 1f);
+
+            bfg10kIdleLampMat.color = new Color(1f, 0.62f, 0.14f,
+                    blink > 0.62f ? 0.95f : 0.10f);
+        }
+
+        // The tail light breathes on a slower clock than either, so
+        // the three never fall into step and look like one effect
+        // repeated three times.
+        if (bfg10kIdleLight != null)
+            bfg10kIdleLight.intensity =
+                    1.4f + 0.6f * Mathf.Sin(Time.time * 0.61f);
+
+        // The vent: pale fumes lifting off the tail and hanging,
+        // slow enough to read as heat rather than a burst. Negative
+        // gravity floats them up the way hot gas does (and the way
+        // regolith would on the moon), and the long life lets them
+        // drift out instead of popping.
+        if (Time.time >= bfg10kIdleNextVent)
+        {
+            bfg10kIdleNextVent = Time.time + Random.Range(1.5f, 2.7f);
+
+            Vector3 vent = gun.TransformPoint(
+                    Random.Range(-1.2f, 1.2f), 3.2f,
+                    -Bfg10kMeshHalf * Random.Range(0.35f, 0.9f));
+
+            BfgParticleCloud(vent, 9, new Color(0.55f, 0.72f, 0.60f, 0.30f),
+                    new ParticleSystem.MinMaxCurve(0.5f, 1.7f),
+                    new ParticleSystem.MinMaxCurve(0.5f * Bfg10kScale,
+                                                   1.5f * Bfg10kScale),
+                    3.4f, -0.05f, false);
+
+            // A few bright motes with it, so the vent carries light
+            // as well as haze - the green leaking out of a gun that
+            // is holding a charge it has not spent.
+            BfgParticleCloud(vent, 5, new Color(0.5f, 1f, 0.55f, 0.75f),
+                    new ParticleSystem.MinMaxCurve(1.2f, 3.4f),
+                    new ParticleSystem.MinMaxCurve(0.08f * Bfg10kScale,
+                                                   0.22f * Bfg10kScale),
+                    1.6f, -0.08f, false);
+        }
+    }
+
+    // One SHOCK RING off the mouth: a circle of glow blobs thrown
+    // outward down the barrel's own line, easing wide fast then
+    // settling, shrinking and fading as it spends itself - the
+    // pressure the blast leaves in the air, which a single burst of
+    // particles cannot show because particles have no edge. ONE
+    // shared material for the whole ring (every blob fades
+    // together), so a wave costs a material and a handful of quads,
+    // and the coroutine tears the lot down on its own clock with
+    // nothing left for a later sweep to find.
+    private static IEnumerator Bfg10kShockwave(Vector3 pos, Vector3 dir,
+            float radius, float life, Color tint, int blobs)
+    {
+        GameObject ring = new("RIFTIX_Bfg10kWave");
+        ring.transform.position = pos;
+
+        // The ring's plane sits CROSSWAYS to the shot, so it opens
+        // like a wave front travelling away from the muzzle; every
+        // blob still billboards individually, so the circle holds
+        // from a side view too.
+        Vector3 axis = dir.sqrMagnitude > 0.0001f ? dir.normalized : Vector3.forward;
+        ring.transform.rotation = Quaternion.LookRotation(axis);
+
+        Material mat = FinaleTransparentMaterial(tint, true);
+
+        if (mat == null)
+        {
+            Object.Destroy(ring);
+            yield break;
+        }
+
+        mat.mainTexture = Bfg10kGlowTexture();
+
+        GameObject[] dots = new GameObject[blobs];
+
+        for (int i = 0; i < blobs; i++)
+        {
+            GameObject dot = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(dot.GetComponent<Collider>());
+            dot.name = "RIFTIX_Bfg10kWaveDot";
+            dot.transform.SetParent(ring.transform, false);
+
+            Renderer renderer = dot.GetComponent<Renderer>();
+
+            if (renderer != null)
+            {
+                SetFxMaterial(renderer, mat);
+                dots[i] = dot;
+            }
+            else
+            {
+                Object.Destroy(dot);
+                dots[i] = null;
+            }
+        }
+
+        float born = Time.time;
+
+        while (Time.time - born < life)
+        {
+            float k    = (Time.time - born) / life;
+            float ease = 1f - (1f - k) * (1f - k);      // throws wide fast, then settles
+            float r    = radius * ease;
+
+            // It narrows as it dies: a wave that keeps its width
+            // while fading reads as a ring painted on the air
+            // instead of one spending itself out.
+            float size = Mathf.Lerp(radius * 0.30f, radius * 0.07f, k);
+            float a    = tint.a * (1f - k) * (1f - k);
+
+            // A null test, not an assignment: the cleaner frees this
+            // material the moment its owner map goes down, and a ring
+            // still mid-flight would otherwise write to a dead object
+            // and print an exception for the rest of its life.
+            if (mat != null)
+                mat.color = new Color(tint.r, tint.g, tint.b, a);
+
+            for (int i = 0; i < dots.Length; i++)
+            {
+                GameObject dot = dots[i];
+
+                if (dot == null)
+                    continue;
+
+                float ang = i * (Mathf.PI * 2f / dots.Length);
+
+                dot.transform.localPosition =
+                        new Vector3(Mathf.Cos(ang), Mathf.Sin(ang), 0f) * r;
+                dot.transform.localScale = Vector3.one * size;
+
+                Bfg10kAfterFace(dot);
+            }
+
+            yield return null;
+        }
+
+        for (int i = 0; i < dots.Length; i++)
+        {
+            if (dots[i] != null)
+                Object.Destroy(dots[i]);
+        }
+
+        Object.Destroy(mat);
+        Object.Destroy(ring);
+    }
+
+    // Everything the fire throws out of the mouth ON TOP of the
+    // burst it already had: two shock rings peeling down the
+    // barrel's line, a lance of motes fired straight ahead, and a
+    // rain of hot embers that hangs and falls around the gun - a
+    // beginning (the wave), a direction (the lance) and a
+    // consequence (the rain), so the blast has a shape instead of
+    // only a place.
+    private static void Bfg10kBlastFX(Vector3 muzzle, Vector3 dir)
+    {
+        // The moon yard takes the shot too: a beat of green kicked
+        // across the whole slab's ambient light, run down by the
+        // ambience ticker. Only fires if the map is actually up.
+        if (flatMap != null)
+            flatMapFlashUntil = Time.time + 0.55f;
+
+        // Twin waves: a tight one that snaps out in half a second
+        // and a wide one that follows slower behind it - the pair
+        // reads as pressure, where one ring reads as a decal. Both
+        // are born on the mouth and travel the barrel's own line.
+        CoroutineManager.Instance.StartCoroutine(
+                Bfg10kShockwave(muzzle, dir, 22f * Bfg10kScale, 0.55f,
+                        new Color(0.9f, 1f, 0.92f, 0.9f), 16));
+
+        CoroutineManager.Instance.StartCoroutine(
+                Bfg10kShockwave(muzzle, dir, 42f * Bfg10kScale, 0.95f,
+                        new Color(0.45f, 1f, 0.55f, 0.6f), 20));
+
+        // The lance: white-hot motes fired down the barrel's line
+        // at half again the speed of the burst's own spray, so the
+        // shot has a visible DIRECTION out of the mouth instead of
+        // only a place it started from.
+        BfgParticleCloud(muzzle, 56, new Color(0.85f, 1f, 0.9f, 0.95f),
+                new ParticleSystem.MinMaxCurve(20f * Bfg10kScale, 46f * Bfg10kScale),
+                new ParticleSystem.MinMaxCurve(0.07f * Bfg10kScale, 0.26f * Bfg10kScale),
+                0.6f, 0.7f, false, dir);
+
+        // The rain: warm embers thrown up and out, then pulled back
+        // down - two and a bit seconds of them, which is the only
+        // thing still moving around the gun once the green has gone.
+        // The one warm colour on this page: heat, not light.
+        BfgParticleCloud(muzzle, 48, new Color(1f, 0.78f, 0.44f, 0.9f),
+                new ParticleSystem.MinMaxCurve(5f * Bfg10kScale, 14f * Bfg10kScale),
+                new ParticleSystem.MinMaxCurve(0.10f * Bfg10kScale, 0.30f * Bfg10kScale),
+                2.3f, 1.5f, false);
+
+        // The GROUND answers: a wave rolled flat across the floor
+        // instead of down the barrel's line. Its plane is the floor
+        // (dir = up), so it travels outward in every direction from
+        // under the mouth - the pressure you feel in your legs, made
+        // visible. Blobs 0 because a floor ring is one quad, not a
+        // ring of billboards.
+        CoroutineManager.Instance.StartCoroutine(
+                Bfg10kShockwave(new Vector3(muzzle.x,
+                                             Mathf.Min(muzzle.y, bfg10kGroundY + 0.5f),
+                                             muzzle.z),
+                        Vector3.up, 58f * Bfg10kScale, 1.25f,
+                        new Color(0.5f, 1f, 0.55f, 0.55f), 0));
+
+        // And one more in the AIR: a slow, wide, low-alpha ring that
+        // outlives the twin waves, so the blast keeps unfolding for a
+        // beat after the sharp pair has snapped shut.
+        CoroutineManager.Instance.StartCoroutine(
+                Bfg10kShockwave(muzzle, dir, 74f * Bfg10kScale, 1.6f,
+                        new Color(0.35f, 1f, 0.45f, 0.32f), 24));
+
+        // The mouth keeps burning after the shot has gone: a white
+        // heart at the lip that cools through green to nothing over
+        // a second and a half, with a light behind it that dies on
+        // the same clock. Nothing else stays lit on the gun, so this
+        // is what the eye lands on afterwards.
+        CoroutineManager.Instance.StartCoroutine(Bfg10kMuzzleAfterglow(muzzle, dir));
+
+        // And the thing every real big-caliber weapon leaves behind:
+        // smoke. Not fire, not light - just hot gas drifting off the
+        // mouth and cooling into the void, long after the flash is
+        // gone. It is the piece that makes the shot feel like it
+        // happened to a physical object rather than to a light.
+        CoroutineManager.Instance.StartCoroutine(Bfg10kMuzzleSmoke(muzzle, dir));
+    }
+
+    // Muzzle smoke: a slow column lifting off the lip, lit by its
+    // own dying heat. Simulation is WORLD space so the gun can swing
+    // away and the smoke keeps standing where it was made - which is
+    // exactly how smoke behaves. One-shot, self-cleaning, no static
+    // state: the particle system and its material go together when
+    // the lifetime ends.
+    private static IEnumerator Bfg10kMuzzleSmoke(Vector3 muzzle, Vector3 dir)
+    {
+        // Only if the gun is actually standing - a smoke column
+        // rising from nothing would be the one unmissable bug here.
+        if (!bfg10kPlaced)
+            yield break;
+
+        GameObject puff = new GameObject("RIFTIX_Bfg10kMuzzleSmoke");
+        puff.transform.position = muzzle + dir * 2f;
+
+        ParticleSystem smoke = puff.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = smoke.main;
+        main.loop            = false;
+        main.playOnAwake     = true;
+        main.duration        = 1f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(6f, 13f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(1.6f, 7f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(4f, 15f);
+        main.startColor      = new Color(0.66f, 0.7f, 0.74f, 0.34f);
+        main.gravityModifier = -0.015f;   // hot gas rises, then hangs
+        main.maxParticles    = 90;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+        main.scalingMode     = ParticleSystemScalingMode.Hierarchy;
+        main.cullingMode     = ParticleSystemCullingMode.AlwaysSimulate;
+
+        ParticleSystem.EmissionModule emission = smoke.emission;
+        emission.rateOverTime = 46f;
+
+        ParticleSystem.ShapeModule shape = smoke.shape;
+        shape.shapeType = ParticleSystemShapeType.Cone;
+        shape.angle     = 22f;
+        shape.radius    = 2.4f;
+        shape.rotation  = Quaternion.LookRotation(dir).eulerAngles;
+
+        ParticleSystem.VelocityOverLifetimeModule drift =
+                smoke.velocityOverLifetime;
+        drift.enabled     = true;
+        drift.space       = ParticleSystemSimulationSpace.World;
+        drift.x           = new ParticleSystem.MinMaxCurve(-0.7f, 0.7f);
+        drift.y           = new ParticleSystem.MinMaxCurve(1.4f, 3.4f);
+        drift.z           = new ParticleSystem.MinMaxCurve(-0.7f, 0.7f);
+
+        ParticleSystem.LimitVelocityOverLifetimeModule settle =
+                smoke.limitVelocityOverLifetime;
+        settle.enabled = true;
+        settle.limit   = 2.2f;
+        settle.dampen  = 0.55f;
+
+        ParticleSystemRenderer smokeRenderer =
+                smoke.GetComponent<ParticleSystemRenderer>();
+
+        // Fresh material per shot, destroyed with the system - a
+        // shared one would be freed by whichever shot ended first.
+        Material smokeMat = FinaleTransparentMaterial(
+                new Color(0.66f, 0.7f, 0.74f, 0.34f), true);
+
+        if (smokeMat != null)
+        {
+            smokeMat.mainTexture = Bfg10kGlowTexture();
+
+            if (smokeRenderer != null)
+                SetFxMaterial(smokeRenderer, smokeMat);
+        }
+
+        // Emit once for the shot, then let it burn itself out.
+        smoke.Emit(70);
+
+        float born = Time.time;
+        float life = 11f;
+
+        while (Time.time - born < life && puff != null)
+        {
+            // The heat drains out of the cloud: it goes from a warm
+            // grey with a green cast straight after the shot to a
+            // cold, nearly invisible vapour at the end. Colour AND
+            // alpha, because a smoke that only fades is a sprite
+            // that is switching off.
+            float k = 1f - (Time.time - born) / life;
+
+            if (smokeMat != null)
+            {
+                float heat = Mathf.Clamp01(k * 1.8f);
+
+                smokeMat.color = new Color(
+                        Mathf.Lerp(0.6f, 0.72f, heat),
+                        Mathf.Lerp(0.66f, 0.92f, heat),
+                        Mathf.Lerp(0.72f, 0.7f, heat),
+                        Mathf.Clamp01(0.34f * (0.25f + 0.75f * k)));
+            }
+
+            yield return null;
+        }
+
+        if (puff != null)
+            Object.Destroy(puff);
+
+        if (smokeMat != null)
+            Object.Destroy(smokeMat);
+    }
+
+    // The residue of the shot itself: a billboard on the lip and a
+    // point light, both ramping DOWN over their life - white-hot for
+    // a heartbeat, green while it cools, gone at the end. Runs on
+    // the shared coroutine host and cleans up its own object, light
+    // and material, so there is no static state to leak between
+    // shots.
+    private static IEnumerator Bfg10kMuzzleAfterglow(Vector3 muzzle, Vector3 dir)
+    {
+        const float life = 1.6f;
+
+        GameObject heart = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(heart.GetComponent<Collider>());
+        heart.name = "RIFTIX_Bfg10kMuzzleGlow";
+        heart.transform.position = muzzle + dir * 1.5f;
+
+        Renderer heartRenderer = heart.GetComponent<Renderer>();
+        Material  heartMat     = heartRenderer != null
+                ? FinaleTransparentMaterial(new Color(1f, 1f, 1f, 0.9f), true)
+                : null;
+
+        if (heartMat != null)
+        {
+            heartMat.mainTexture = Bfg10kGlowTexture();
+            SetFxMaterial(heartRenderer, heartMat);
+        }
+        else
+        {
+            Object.Destroy(heart);
+            yield break;
+        }
+
+        GameObject lamp = new("RIFTIX_Bfg10kMuzzleLamp");
+        lamp.transform.position = muzzle + dir * 3f;
+
+        Light light = lamp.AddComponent<Light>();
+        light.type      = LightType.Point;
+        light.color     = new Color(0.55f, 1f, 0.6f);
+        light.range     = 34f * Bfg10kScale;
+        light.intensity = 26f;
+        light.shadows   = LightShadows.None;
+
+        float born = Time.time;
+
+        while (Time.time - born < life && heart != null)
+        {
+            float u = (Time.time - born) / life;      // 0 -> 1
+            float k = 1f - u;                         // fades out
+
+            // White for the first fifth, then the green comes back
+            // as it cools - the same ladder the panels run, at a
+            // distance you can actually see.
+            float heat = Mathf.Clamp01(1f - u * 3.2f);
+
+            heartMat.color = new Color(
+                    Mathf.Lerp(0.45f, 1f, heat),
+                    1f,
+                    Mathf.Lerp(0.5f, 1f, heat),
+                    Mathf.Clamp01(0.95f * k * k));
+
+            heart.transform.localScale =
+                    Vector3.one * (10f * Bfg10kScale) * (0.7f + 0.6f * u);
+
+            light.intensity = 26f * k * k;
+
+            yield return null;
+        }
+
+        if (heart != null)
+            Object.Destroy(heart);
+
+        if (heartMat != null)
+            Object.Destroy(heartMat);
+
+        if (lamp != null)
+            Object.Destroy(lamp);
     }
 
     // Everything in the air dies with the gun that fired it: beams,
@@ -15994,6 +20345,11 @@ public abstract class ConsoleAssetPages
         }
 
         bfg10kBeams.Clear();
+
+        // The residue is not on the beam list - it rides the shot's
+        // own clock - so it needs the same sweep here: nothing left
+        // glowing in the room when the button reads OFF.
+        Bfg10kAfterClear();
 
         DropBfg10kCharge();
     }
@@ -17739,6 +22095,9576 @@ public abstract class ConsoleAssetPages
         GTConsole.ExecuteCommand("tp", target.ActorNumber, summonPos);
 
         NotifiLib.SendNotification("Summoned " + target.NickName + " into the Demon Domain.");
+    }
+
+    // ------------------------------------------------------------------
+    // Flat map: a 600 metre slab parked far out in the void with a
+    // climbable mountain and a real concrete BASE - rooms, ribbon
+    // windows, stairs to the roof - with the BFG 10000 standing on
+    // that roof the moment the map opens, barrel turned at the
+    // mountain. Pure LOCAL geometry (no bundle, no admin gate); the
+    // roof gun is the one networked piece and it goes through the
+    // same CanSpawn as pressing the BFG button itself. The beam
+    // DENTS the terrain it lands on: a torn crater with a raised
+    // rim, a hot glow that cools inside the bowl, a scorch that
+    // stays. The button teleports you onto the map; turning it off
+    // teleports you back first - and takes the roof gun with it,
+    // so nothing is left floating in the void.
+    // ------------------------------------------------------------------
+
+    private static GameObject flatMap;
+    private static Vector3    flatMapReturn;
+    private static bool       flatMapHasReturn;
+    private static bool       flatMapSpawnedBfg;
+
+    // Terrain meshes the beam can carve, plus their pristine
+    // vertices so no amount of repeated fire can punch through the
+    // slab or hollow the mountain out.
+    private static Mesh      flatMapGroundMesh;
+    private static Vector3[] flatMapGroundOrig;
+    private static Vector3[] flatMapMountainOrig;
+
+    // Scorch decals, capped so a long fight cannot stack hundreds
+    // of quads into the scene. Crack decals join the same list -
+    // they are burn marks too.
+    private static readonly List<GameObject> flatMapScorches = new();
+
+    // Rim debris: little rock chips thrown out of every crater,
+    // raycast down onto the freshly re-cooked collider so they sit
+    // on the real surface. Capped and recycled like the scorches.
+    private static readonly List<GameObject> flatMapDebris = new();
+
+    // Every terrain hit, newest last: a SECOND shot within 7.5 m
+    // of an earlier one digs a proper hole instead of stacking
+    // two shallow bowls - deeper push, torn rim, higher cap (the
+    // floor keeps its skin either way). Cleared with the map.
+    private static readonly List<Vector3> flatMapHits = new();
+
+    // The map's own AMBIENCE - what the moon does while nobody is
+    // shooting it. Three pieces, all children of the root so the
+    // close takes them: a lazy drift of regolith motes across the
+    // whole slab, the four corner beacons strobing in sequence so
+    // the edge of the world reads at night, and a slow breathing
+    // ring on the landing pad. The fields exist only so the ticking
+    // coroutine can find them frame to frame; the objects die with
+    // the map, the fields are nulled on close.
+    private static GameObject[] flatMapAmbStrobe;
+    private static Material[]   flatMapAmbStrobeMat;
+    private static GameObject   flatMapAmbRing;
+    private static Material     flatMapAmbRingMat;
+    private static bool         flatMapAmbTicking;
+
+    // Second pass of ambience: the slab gets a WEATHER layer on top
+    // of its markers. Four shafts of light standing over the corner
+    // posts, a searchlight sweeping the yard from the base roof, low
+    // sheets of haze crawling over the floor, and meteors burning
+    // across the dome every few seconds. Same rule as the first
+    // pass: everything is a child of the root, so the close takes
+    // the lot, and the ticker watches flatMap and ends itself.
+    private static GameObject[] flatMapAmbShaft;
+    private static Material[]   flatMapAmbShaftMat;
+    private static GameObject   flatMapAmbBeam;
+    private static Material     flatMapAmbBeamMat;
+    private static GameObject[] flatMapAmbPool;
+    private static Material[]   flatMapAmbPoolMat;
+    private static Light[]      flatMapAmbPostLight;
+    private static Light        flatMapAmbSpot;
+    private static GameObject[] flatMapAmbHaze;
+    private static Material[]   flatMapAmbHazeMat;
+    private static Vector3[]    flatMapAmbHazeHome;
+
+    // Fourth pass - MOTION ON THE FLOOR. Four rails of running light
+    // pegged to the slab's edge, a wide band that sweeps the whole
+    // yard end to end, and a rotating hazard beacon on the base roof.
+    // Same contract as everything above: children of the root, one
+    // shared material per fixture, handles dropped by the ticker's
+    // exit and by the close.
+    private static GameObject[] flatMapRail;
+    private static Material[]   flatMapRailMat;
+
+    private static GameObject flatMapSweep;
+    private static Material   flatMapSweepMat;
+
+    private static GameObject flatMapBeacon;
+    private static Material   flatMapBeaconMat;
+    private static GameObject flatMapBeaconPool;
+    private static Material   flatMapBeaconPoolMat;
+
+    // Two floodlight throws off the base roof: a swinging arm each,
+    // carrying a pair of crossed sheets so the beam has a section
+    // that reads from any angle you stand at.
+    private static Transform[] flatMapFloodArm;
+    private static Material[]  flatMapFloodMat;
+    private static Vector3[]   flatMapFloodPos;
+
+    // When the yard was switched on. Every "comes alive" animation
+    // measures against this so the map POWERS UP in stages - posts
+    // first, then the searchlight, then the rails, then the sweep,
+    // then the beacon - instead of arriving fully lit like a
+    // photograph someone forgot to take the exposure for.
+    private static float flatMapBootAt;
+
+    // The landing kick's memory: where your feet were, when, and when
+    // the last puff was allowed. Without the cooldown a slide along
+    // the floor would machine-gun dust into existence.
+    private static Vector3 flatMapLastBodyPos;
+    private static float   flatMapLastBodyT;
+    private static float   flatMapKickCool;
+    private static float   flatMapStepCool;
+
+    // Regolith GLINTS: the sun catching a crystal in the soil. This
+    // is the detail that separates "a grey floor" from "a photograph
+    // of the moon" - a field of tiny specular sparks that flash on
+    // their own clocks and are gone before you can look straight at
+    // one. Seventy quads, one material each so they can flash
+    // independently, all children of the root.
+    private static GameObject[] flatMapGlint;
+    private static Material[]   flatMapGlintMat;
+    private static float[]      flatMapGlintPhase;
+
+    // Steam bleeding off the roof vents, running as long as the map
+    // is open. One material shared by all three, freed with them.
+    private static Material flatMapSteamMat;
+
+    // Interior light escaping through the ribbon slits - the band
+    // between the wall's lower and upper courses. Three quads, one
+    // material each so one window can fail while the others hold.
+    private static GameObject[] flatMapWin;
+    private static Material[]   flatMapWinMat;
+
+    // The doorway: glow in the opening, a pool on the apron just
+    // outside it, and a wider spill where that light falls off the
+    // foundation onto the slab. Three separate objects because they
+    // breathe at different rates - light in the air, on the deck,
+    // and on the ground are never the same brightness.
+    private static GameObject flatMapDoor;
+    private static Material   flatMapDoorMat;
+    private static GameObject flatMapDoorPool;
+    private static Material   flatMapDoorPoolMat;
+    private static GameObject flatMapDoorSpill;
+    private static Material   flatMapDoorSpillMat;
+
+    // The comm dish: a slow continuous yaw on its own mast, with a
+    // red feed indicator blinking at the focus.
+    private static Transform flatMapDish;
+    private static GameObject flatMapDishLamp;
+    private static Material   flatMapDishLampMat;
+
+    // Ground haze: four wide, very faint sheets sliding over the
+    // regolith on absolute paths - the dust that is always moving
+    // somewhere on a slab this size.
+    private static GameObject[] flatMapDrift;
+    private static Material[]   flatMapDriftMat;
+    private static Vector3[]    flatMapDriftHome;
+
+    // Parapet edge markers: twelve amber quads around the roof rim,
+    // lit in sequence so a bright band walks the perimeter - the
+    // base reading as a perimeter you could guard, not a box.
+    private static GameObject[] flatMapEdge;
+    private static Material[]   flatMapEdgeMat;
+
+    // The meteor streaks' material is shared by every streak and is
+    // NOT a child of anything, so it is torn down on close by hand.
+    private static Material flatMapStreakMat;
+
+    // Third pass - DRAMA. Where the first pass marked the map and
+    // the second gave it weather, this one gives it a SKY and a
+    // GRID: three aurora curtains hanging over the horizon in
+    // green, teal and violet; an atmosphere halo chewed out of the
+    // middle by the planet in front of it; a low sun glare on the
+    // horizon; six conduits of running energy radiating out of the
+    // landing pad; two survey rings turning under it; a dozen hero
+    // stars twinkling on their own clocks; and two dust devils
+    // wandering the slab. On top of that, a fired BFG kicks the
+    // whole yard's ambient light green for a beat.
+    //
+    // Same contract as everything else here: children of the root,
+    // materials freed by RiftixMaterialCleaner as the objects die,
+    // fields nulled by the ticker's exit and by the close.
+    private static GameObject[] flatMapAurora;
+    private static Material[]   flatMapAuroraMat;
+
+    private static GameObject flatMapSun;
+    private static Material   flatMapSunMat;
+    private static GameObject flatMapSunHalo;
+    private static Material   flatMapSunHaloMat;
+
+    private static GameObject[] flatMapConduit;
+    private static Material[]   flatMapConduitMat;
+
+    private static GameObject[] flatMapSurvey;
+    private static Material[]   flatMapSurveyMat;
+
+    private static GameObject[] flatMapTwinkle;
+    private static Material[]   flatMapTwinkleMat;
+    private static Vector3[]    flatMapTwinkleHome;
+
+    private static readonly List<GameObject> flatMapWhirl    = new();
+    private static readonly List<Vector3>   flatMapWhirlHome = new();
+    private static readonly List<Material>  flatMapWhirlMat  = new();
+
+    // Where the two worlds went, remembered as they are built so
+    // the drama pass can hang an atmosphere on each of them, and
+    // the halos themselves. Cleared on close - the worlds went
+    // with the map, so their rings have no business surviving.
+    private static readonly List<Vector3> flatMapPlanetPos    = new();
+    private static readonly List<float>   flatMapPlanetRadius = new();
+
+    private static readonly List<GameObject> flatMapPlanetHalo    = new();
+    private static readonly List<Material>   flatMapPlanetHaloMat = new();
+    private static readonly List<Color>      flatMapPlanetHaloTint = new();
+
+    // The worlds themselves, kept so the ticker can turn them. Built
+    // with a fixed tilt and no motion, a planet reads as a painted
+    // ball; turning it a fraction of a degree per second is the whole
+    // difference between scenery and something that is actually
+    // spinning out there. Mars turns one way, Earth the other.
+    private static readonly List<GameObject> flatMapPlanetBody   = new();
+    private static readonly List<float>      flatMapPlanetSpinSp = new();
+
+    // The sun's camera ghosts: five small discs strung along the
+    // line from the sun through your eye, which is where a real lens
+    // puts them. They only appear when you are actually LOOKING
+    // toward the sun - a flare you can see coming is what makes the
+    // sun feel like a source rather than a decal.
+    private static readonly List<GameObject> flatMapFlare    = new();
+    private static readonly List<Material>   flatMapFlareMat = new();
+    private static readonly List<Vector3>    flatMapFlareOff = new();
+    private static readonly List<Color>      flatMapFlareTint = new();
+
+    // Where the sun hangs, MAP-LOCAL: one number shared by the glare
+    // quad and the flare that follows it, so the two can never drift
+    // apart and end up with ghosts coming off a dark patch of sky.
+    private static readonly Vector3 FlatMapSunLocal =
+            new Vector3(-455f, 92f, 545f);
+
+    // The star dome itself, kept so the ticker can turn it. A sky
+    // that never moves reads as a painted ceiling; a sky that creeps
+    // reads as a sky. Barely perceptible - about a degree every few
+    // seconds - because anything faster reads as the world spinning
+    // under your feet.
+    private static GameObject flatMapStarDome;
+
+    private static Texture2D flatMapCurtainTex;
+
+    // The yard's own light while the map stands, and the clock a
+    // fired BFG's flash runs down on. flatMapAmbientLit says the
+    // flash has actually touched RenderSettings, so the ticker only
+    // writes it back when it was the one that changed it.
+    private static Color flatMapAmbientBase = new Color(0.30f, 0.32f, 0.39f);
+    private static bool  flatMapAmbientLit;
+    private static float flatMapFlashUntil;
+
+    // ---- POST. Additive FX only look like light until something
+    // actually BLOOMS them - that is the difference between a green
+    // quad and a green light. A URP Volume stands up with the map
+    // and comes down with it: bloom so every glow above spills past
+    // its own edge, a vignette to pull the corners in so the slab
+    // reads as somewhere you are standing rather than a bright
+    // rectangle. The camera's post flag and the profile are both
+    // SAVED and put back, so closing the map leaves the room exactly
+    // as it was found - including if this half never ran at all.
+    //
+    // The profile is a ScriptableObject we make, so it is Destroy()'d
+    // by hand: Unity does not collect it with the GameObject.
+    // Volume/VolumeProfile are CORE (UnityEngine.Rendering); Bloom,
+    // Vignette and Tonemapping are the URP overrides on top.
+    private static UnityEngine.Rendering.VolumeProfile                 flatMapProfile;
+    private static UnityEngine.Rendering.Volume                       flatMapVolume;
+    private static UnityEngine.Rendering.Universal.UniversalAdditionalCameraData flatMapPostCam;
+    private static bool                                                   flatMapPostWasOn;
+    private static bool                                                   flatMapPostSaved;
+
+    // The map's own sun and the room's previous one. RenderSettings.sun
+    // is how URP decides WHICH directional light is the sun - without
+    // claiming it, our light would have to out-intensity whatever the
+    // room already had, and lose silently if it could not. Saved and
+    // put back exactly like the skybox and the ambient, so the world
+    // we came from gets its own sun back the moment the map closes.
+    private static Light flatMapSunLight;
+    private static Light flatMapSavedSun;
+    private static bool  flatMapSunSaved;
+
+    // The room's shadow quality, if we were the ones who switched it
+    // on for the map. Restored the same way as the sun slot - only
+    // ever written back if this map actually changed it.
+    private static ShadowQuality flatMapSavedShadows;
+    private static bool          flatMapShadowsSaved;
+
+    // Crater plumes: the hot rock a shot leaves behind keeps
+    // smoking for a while. Capped like the scorches - a long fight
+    // must not stack a hundred particle systems on the slab.
+    private static readonly List<GameObject> flatMapEmbers = new();
+
+    // The base is built at its original coordinates and then
+    // SCALED as one piece about its footprint centre: every
+    // child keeps its authored pose, the wrapper does the
+    // arithmetic, and the gun plant + walkway stripe are the
+    // only two places that need to know the new numbers.
+    private static readonly Vector3 FlatMapBaseCentre = new Vector3(-70f, 0f, 65f);
+    private const float FlatMapBaseScale = 1.5f;
+
+    // The space sky: saved ambient + skybox on the way in,
+    // restored on the way out - a star cubemap (no planets in
+    // it; the planets are geometry, so they hold up whatever
+    // the camera clears with).
+    private static bool          flatMapSkySaved;
+    private static Material      flatMapSavedSkybox;
+    private static UnityEngine.Rendering.AmbientMode flatMapSavedAmbientMode;
+    private static Color         flatMapSavedAmbient;
+    private static Material      flatMapStarMat;
+    private static Material      flatMapStarSkybox;
+
+    // The sky PAINT: one 1024 texture feeding both the skybox and the
+    // dome, now a full milky-way band of violet/teal/blue cloud over
+    // the black instead of a plain star scatter. It costs four noise
+    // samples a pixel to bake, so it is cached by hand - without this
+    // the first map open built the SAME million-pixel texture twice
+    // (once for the dome material, once for the skybox wrapper).
+    private static Texture2D flatMapStarTex;
+
+    // The hero MOON: a big cratered disc low over the ridge with a
+    // white halo chewed around it, plus the small companion star the
+    // reference sky hangs beside it. The moon is a real world like
+    // the other two - same builder, same collider, so the beam can
+    // crater it - but it turns a fraction of a degree a second
+    // instead of racing, because a visibly spinning moon reads as a
+    // fairground prop.
+    private static Texture2D   flatMapMoonTex;
+    private static readonly Vector3 FlatMapMoonLocal =
+            new Vector3(330f, 230f, -475f);
+
+    private static GameObject flatMapCompanion;
+    private static Material   flatMapCompanionMat;
+
+    // Three enormous soft clouds hung high in the band - violet, teal
+    // and blue - so the painted sky has something that moves with
+    // PARALLAX when you walk the slab, and a cold pool of moonlight
+    // lying on the regolith under the moon.
+    private static GameObject[] flatMapNebula;
+    private static Material[]   flatMapNebulaMat;
+
+    // Six low strips of violet-blue wash ringing the horizon, so the
+    // painted sky and the regolith meet on a glow instead of a hard
+    // line - the one thing a black star sky always needs and a black
+    // star sky never has.
+    private static GameObject[] flatMapHorizon;
+    private static Material[]   flatMapHorizonMat;
+
+    // Two satellites on tilted great circles: a pivot at the dome's
+    // centre, the speck hung off it, the pivot turned a few hundredths
+    // of a radian a second. Traffic in the sky, seen only out of the
+    // corner of an eye - which is precisely why it works.
+    private static GameObject[] flatMapSatPivot;
+    private static GameObject[] flatMapSatellite;
+    private static Material[]   flatMapSatMat;
+
+    private static GameObject   flatMapMoonPool;
+    private static Material     flatMapMoonPoolMat;
+
+    // THE DOORWAY: the map no longer DRAGS you out to the slab - it
+    // tears a door into the air a few metres in front of you and
+    // you walk through it. Every piece of it is painted, no Light,
+    // because the URP budget is already spent on the yard; and it
+    // hangs off the map ROOT even though it stands in the ROOM, so
+    // the close takes it with everything else and only the handles
+    // are ever nulled by hand.
+    private static GameObject     flatMapPortal;
+    private static GameObject[]   flatMapPortalPart;    // rim, swirl A, swirl B, core, column
+    private static Material[]     flatMapPortalPartMat;
+    private static GameObject     flatMapPortalPool;    // the spill on the floor
+    private static Material       flatMapPortalPoolMat;
+    private static GameObject[]   flatMapPortalWave;    // two rings walking outward
+    private static Material[]     flatMapPortalWaveMat;
+    private static ParticleSystem flatMapPortalSwirl;   // motes orbiting the door
+    private static ParticleSystem flatMapPortalInflow;  // motes marched into it
+    private static Vector3        flatMapPortalPos;     // centre - the crossing test
+    private static Vector3        flatMapPortalFwd;     // the way the door faces
+    private static Vector3        flatMapPortalRight;
+    private static float          flatMapPortalFloor;   // the ground it stands on
+    private static float          flatMapPortalAt;      // when it tore open
+    private static float          flatMapPortalArmedAt; // when stepping through starts counting
+    private static float          flatMapPortalSide;    // which side of the door you were on
+    private static bool           flatMapPortalUsed;    // one door, one crossing
+    private static int            flatMapPortalMode;    // 0 = into the map, 1 = back home
+    private static int            flatMapPortalGen;     // bumped per door - stale timers die
+    private static ParticleSystem flatMapPortalArcs;    // sparks crawling the rim
+    private static ParticleSystem flatMapPortalVent;    // wisps venting at the floor
+    private static Vector3        flatMapPortalHomePos; // where it stands - the sway
+    private static Quaternion     flatMapPortalHomeRot; // is measured from THIS, never
+                                                       // accumulated from its own drift
+
+    // Gorilla Tag hard-sets Camera.farClipPlane = 500 when the rig
+    // starts, and five hundred metres is a WALL: the star dome at
+    // seven hundred sixty and both worlds at six hundred live
+    // entirely beyond it, so the sky the map paints is clipped away
+    // and the player sees plain room instead - "can't see the
+    // skybox" was the clip plane, not the sky. While the map is
+    // open the clip is held out to twelve hundred (re-checked twice
+    // a second, so a respawn or mode switch that resets it gets
+    // overwritten again), and the room's own value goes back on
+    // close.
+    //
+    // Twelve hundred, NOT three thousand - this was the lag. The
+    // room's own world sits fourteen hundred metres out at the
+    // origin, so holding the clip at three thousand dragged every
+    // tree, rock and tunnel of Gorilla Tag into the draw list for
+    // as long as the flat map stood, hundreds of extra draw calls a
+    // frame to render a world that is a speck on the horizon. At
+    // twelve hundred the whole yard - slab edge at three hundred,
+    // dome at seven hundred sixty, both worlds at six hundred -
+    // still fits with room to walk off the plate, and everything
+    // past it stops being drawn.
+    private const float flatMapFarClipWant = 1200f;
+    private static float   flatMapSavedFarClip;
+    private static bool    flatMapFarSaved;
+    private static Camera  flatMapFarCam;
+
+    // Materials the crater FX reuses across shots (chips wear the
+    // mountain's rock), assigned on every build.
+    private static Material flatMapRockMat;
+
+    // The thrown chip: one irregular flat-shaded chunk mesh every
+    // crater's debris shares, rebuilt fresh with the map.
+    private static Mesh flatMapChipMesh;
+
+    // The fracture web: transparent with torn radial cracks, alpha
+    // blended so the hit reads as CRACKED rock, not a smudge.
+    private static Texture2D flatMapCrackTex;
+
+    // The two planets' faces: half a million pixels of Perlin each,
+    // and they were baked AGAIN on every rebuild of the map - a
+    // quarter second of frozen game each time the button was
+    // pressed. The textures outlive the map (they are plain assets,
+    // not children of the root), so the second build onward just
+    // picks them up.
+    private static Texture2D flatMapMarsTex;
+    private static Texture2D flatMapEarthTex;
+
+    // Plant override: SpawnFlatMap wants the gun on the roof at a
+    // fixed spot with the barrel turned at the mountain, but
+    // Bfg10kPlantPose normally plants on the ground AHEAD of your
+    // head. Set for the duration of one SpawnBfg10k call, consumed
+    // by that plant, cleared after no matter what happened.
+    private static bool    bfg10kPlantOverride;
+    private static Vector3 bfg10kPlantOverridePos;
+    private static Vector3 bfg10kPlantOverrideFwd;
+
+    // Far out on both axes: legitimate map geometry lives within a
+    // few hundred metres of the origin, so nothing can intersect
+    // this - and it is flat all the way to its own edge.
+    private static readonly Vector3 FlatMapCentre = new Vector3(1000f, 0f, 1000f);
+
+    // One far-clip coroutine for the void map - a second one would
+    // fight over the same camera value.
+    private static bool farClipHolding;
+
+    // Roof of the base (local) and the barrel line: from the roof
+    // toward the mountain, so the first shot carves it. The roof
+    // height is the original 17.5 grown by FlatMapBaseScale about
+    // the base centre - the plant has to land on the deck the
+    // scaled bunker actually grew.
+    private static readonly Vector3 FlatMapRoof   = new Vector3(-70f, 17.5f * FlatMapBaseScale, 65f);
+    private static readonly Vector3 FlatMapGunFwd = new Vector3(155f, 0f, -135f).normalized;
+
+    // Where the roof FIXTURES stand. The deck tops out at
+    // 17.5 * FlatMapBaseScale = 26.25, the parapet at 29.25, and the
+    // BFG plants itself at the roof's CENTRE with a seventy metre
+    // body standing over it - so anything mounted up here has to live
+    // in a CORNER, outboard of the parapet and clear of the gun.
+    //
+    // Every one of these used to be (-70, 44, 65): the roof centre at
+    // roughly the GUN'S own pivot height. The searchlight, both
+    // floodlights and the hazard beacon were all buried inside the
+    // cannon, fifteen metres above the deck they were supposed to be
+    // standing on, with nothing holding any of them up. They are on
+    // corners now, each on its own mast, each throwing OUTWARD so no
+    // beam ever crosses the building it is mounted on.
+    private static readonly Vector3 FlatMapRoofNE = new Vector3(-26f, 30.5f, 99f);
+    private static readonly Vector3 FlatMapRoofSW = new Vector3(-114f, 34f, 31f);
+    private static readonly Vector3 FlatMapRoofNW = new Vector3(-114f, 34f, 99f);
+    private static readonly Vector3 FlatMapRoofSE = new Vector3(-26f, 36f, 31f);
+
+    // Deck height under those corners - where a mast's feet go and
+    // where the beacon's pool of red belongs.
+    private const float FlatMapDeckTop = 17.5f * FlatMapBaseScale;
+
+    // Outboard azimuth of each corner, in the (sin, cos) convention
+    // the beams below use, plus how far each fixture is allowed to
+    // swing either side of it. An arc, never a full turn: a real
+    // searchlight on a roof sweeps the YARD, not its own walls.
+    private static readonly float FlatMapRoofYawNE =
+            Mathf.Atan2(0.792f, 0.611f) * Mathf.Rad2Deg;
+    private static readonly float FlatMapRoofYawSW =
+            Mathf.Atan2(-0.792f, -0.611f) * Mathf.Rad2Deg;
+    private static readonly float FlatMapRoofYawNW =
+            Mathf.Atan2(-0.792f, 0.611f) * Mathf.Rad2Deg;
+
+    public static string FlatMapDisplay()
+    {
+        ButtonInfo button = Buttons.GetIndex("Flat Map");
+
+        return
+                $"Flat Map: {(button != null && button.enabled
+                                  ? "<color=green>ON</color>"
+                                  : "<color=red>OFF</color>")}";
+    }
+
+    // True while a room message is opening the map: SpawnFlatMap
+    // builds the identical slab on this client and steps the player
+    // onto it, but must not ring the doorbell again - a receiver
+    // echoing back would have every modded client re-summoning each
+    // other in a loop forever.
+    private static bool flatMapFromRoom;
+
+    // The room says the flat map is open elsewhere: build the same
+    // slab here (it is built from constants, so it lands in the same
+    // void on every client) and walk onto it. The rig and everything
+    // else about this player stays local - only the position moves.
+    public static void ReceiveFlatMapOpen()
+    {
+        // The map is already up: this press is a re-gather. On
+        // the slab nothing happens - being shoved every time
+        // someone mashes the button would make the map unusable.
+        // Elsewhere (back in the room with the map open) a
+        // doorway tears open in front of you instead of dragging
+        // you a kilometre - walking in is the only way onto this
+        // map now. The switch is marked either way, so pressing
+        // it takes you home instead of opening a second map.
+        if (flatMap != null)
+        {
+            MarkFlatMapButton(true);
+
+            if (GorillaTagger.Instance != null && GorillaTagger.Instance.bodyCollider != null)
+            {
+                Vector3 body = GorillaTagger.Instance.bodyCollider.transform.position;
+
+                if ((body - FlatMapCentre).sqrMagnitude > 600f * 600f
+                    && flatMapPortal == null)
+                    FlatMapPortalOpen(true);
+            }
+
+            return;
+        }
+
+        flatMapFromRoom = true;
+
+        try
+        {
+            SpawnFlatMap();
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogError($"[RIFTIX] flat map open from the room failed: {e}");
+        }
+        finally
+        {
+            flatMapFromRoom = false;
+        }
+
+        MarkFlatMapButton(true);
+
+        if (flatMap != null)
+            NotifiLib.SendNotification(
+                    "<color=grey>[</color><color=green>MAP</color><color=grey>]</color> " +
+                    "A player opened the flat map - a doorway tore open in front of you, walk into it.");
+    }
+
+    // The menu's own toggle flips this when YOU press the button; a
+    // map opened by someone else's message has to flip it by hand or
+    // the switch would read OFF over a map that is very much there.
+    private static void MarkFlatMapButton(bool on)
+    {
+        ButtonInfo button = Buttons.GetIndex("Flat Map");
+
+        if (button != null)
+            button.enabled = on;
+    }
+
+    // ------------------------------------------------------------------
+    // THE DOORWAY
+    //
+    // The slab is built first - it is built from constants, a
+    // kilometre and a half out in the void - and then the door comes
+    // up HERE, in whatever room you happen to be standing in, three
+    // metres in front of your face. Stepping through it is what puts
+    // you on the map. Nothing about it is simulated: five painted
+    // panels, a spill on the floor, two rings walking outward and two
+    // clouds of motes, all of it breathing on its own clock in the
+    // ticker below.
+    // ------------------------------------------------------------------
+
+    // What each painted panel is for, in build order: the torn rim,
+    // two sheets of swirl turning against each other, the white-hot
+    // middle, and the column of light standing over the whole thing.
+    // Fixed by design - only the objects and their materials are per
+    // map.
+    //
+    // Five more behind and in front of those: a wide HALO that
+    // fakes the bloom a real room would get from a hole like
+    // this, a scrolling VEIL of energy across the opening, and
+    // a THROW of light stretched out across the floor on the
+    // side you stand on - the three that make it read as light
+    // instead of as paint.
+    private const int FlatMapPortalVeil  = 6;
+    private const int FlatMapPortalThrow = 7;
+
+    private static readonly Vector3[] FlatMapPortalPartPos =
+    {
+            Vector3.zero,                   // rim
+            new Vector3(0f, 0f, 0.05f),     // swirl A
+            new Vector3(0f, 0f, 0.10f),     // swirl B
+            new Vector3(0f, 0f, 0.15f),     // core
+            new Vector3(0f, 3.1f, -0.05f),  // column, standing over the door
+            new Vector3(0f, 0f, -0.14f),    // halo, behind everything
+            new Vector3(0f, 0f, 0.20f),     // veil, across the opening
+            new Vector3(0f, -1.72f, -1.5f), // throw, out across your floor
+    };
+
+    private static readonly Vector3[] FlatMapPortalPartSize =
+    {
+            new Vector3(3.5f, 4.5f, 1f),
+            new Vector3(3.1f, 4.1f, 1f),
+            new Vector3(2.4f, 3.2f, 1f),
+            new Vector3(1.6f, 2.2f, 1f),
+            new Vector3(2.0f, 5.0f, 1f),
+            new Vector3(5.8f, 6.6f, 1f),    // halo
+            new Vector3(2.3f, 3.1f, 1f),    // veil
+            new Vector3(4.6f, 7.5f, 1f),    // throw
+    };
+
+    // Peak alpha of each panel before the open ramp and the
+    // approach glow are multiplied in. The rim and the middle are
+    // the loud ones; the column over the door is a whisper, and
+    // the three light pieces stay low because they cover more
+    // area than the rest of the door put together.
+    private static readonly float[] FlatMapPortalPartAlpha =
+    {
+            0.62f, 0.50f, 0.42f, 0.80f, 0.26f,
+            0.34f, 0.30f, 0.30f,
+    };
+
+    private static readonly Color[] FlatMapPortalPartTint =
+    {
+            new Color(0.82f, 0.64f, 1f),   // rim: violet
+            new Color(0.62f, 0.95f, 1f),   // swirl A: teal
+            new Color(0.92f, 0.66f, 1f),   // swirl B: violet
+            new Color(0.96f, 0.93f, 1f),   // core: white hot
+            new Color(0.72f, 0.68f, 1f),   // column: pale violet
+            new Color(0.72f, 0.58f, 1f),   // halo: soft violet
+            new Color(0.80f, 0.94f, 1f),   // veil: cold pale blue
+            new Color(0.66f, 0.56f, 1f),   // throw: violet on the floor
+    };
+
+    // Anything belonging to YOU. The doorway's probes are looking
+    // for the floor and for open space, and a hand swung through
+    // the beam is neither.
+    private static bool FlatMapPortalOwnRig(Collider hit)
+    {
+        if (hit == null || hit.transform == null)
+            return false;
+
+        Transform t = hit.transform;
+
+        Transform self = GorillaTagger.Instance != null
+                ? GorillaTagger.Instance.transform : null;
+
+        if (self != null && t.IsChildOf(self))
+            return true;
+
+        VRRig rig = VRRig.LocalRig;
+
+        return rig != null && t.IsChildOf(rig.transform);
+    }
+
+    // One painted panel of the doorway - the same contract as
+    // FlatMapDramaQuad except the size is a VECTOR, because the rim
+    // is an oval and an oval cut out of a square primitive needs two
+    // numbers.
+    private static GameObject FlatMapPortalQuad(Transform parent,
+            string name, Vector3 localPos, Vector3 size,
+            Quaternion localRot, Material mat, Texture2D tex)
+    {
+        if (mat == null)
+            return null;
+
+        if (tex != null)
+            mat.mainTexture = tex;
+
+        GameObject quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(quad.GetComponent<Collider>());
+        quad.name = name;
+        quad.transform.SetParent(parent, false);
+        quad.transform.localPosition = localPos;
+        quad.transform.localRotation = localRot;
+        quad.transform.localScale    = size;
+
+        Renderer quadRenderer = quad.GetComponent<Renderer>();
+
+        if (quadRenderer == null)
+        {
+            Object.Destroy(quad);
+            Object.Destroy(mat);
+            return null;
+        }
+
+        SetFxMaterial(quadRenderer, mat);
+
+        return quad;
+    }
+
+    // Every mote fades in and out over its own life instead of
+    // popping into existence at full brightness - the difference
+    // between weather and sprinkled dots.
+    private static void FlatPortalMotesFade(ParticleSystem ps)
+    {
+        ParticleSystem.ColorOverLifetimeModule over = ps.colorOverLifetime;
+        over.enabled = true;
+
+        Gradient gradient = new();
+        gradient.SetKeys(
+                new[]
+                {
+                        new GradientColorKey(new Color(0.88f, 0.82f, 1f), 0f),
+                        new GradientColorKey(new Color(0.55f, 0.88f, 1f), 1f),
+                },
+                new[]
+                {
+                        new GradientAlphaKey(0f, 0f),
+                        new GradientAlphaKey(0.9f, 0.22f),
+                        new GradientAlphaKey(0f, 1f),
+                });
+        over.color = new ParticleSystem.MinMaxGradient(gradient);
+    }
+
+    // The cloud of motes that ORBITS the door: born in a sphere
+    // around it, simulated in the door's own space, and the ticker
+    // turns the emitter - which turns the whole cloud with it. That
+    // is the entire swirl: no vortex module, no forces, nothing a
+    // Quest has to integrate.
+    private static ParticleSystem FlatMapPortalMakeSwirl(Transform parent)
+    {
+        GameObject body = new GameObject("RIFTIX_FlatMapPortalSwirl");
+        body.transform.SetParent(parent, false);
+        body.transform.localPosition = new Vector3(0f, 0.2f, 0f);
+
+        ParticleSystem ps = body.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = ps.main;
+        main.loop            = true;
+        main.playOnAwake     = true;
+        main.duration        = 6f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(1.6f, 3.4f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.15f, 0.7f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.05f, 0.16f);
+        main.startColor      = new Color(0.82f, 0.76f, 1f, 0.9f);
+        main.gravityModifier = 0f;
+        main.maxParticles    = 70;
+        main.simulationSpace = ParticleSystemSimulationSpace.Local;
+
+        ParticleSystem.EmissionModule emission = ps.emission;
+        emission.rateOverTime = 0f;   // the ticker ramps it in
+
+        ParticleSystem.ShapeModule shape = ps.shape;
+        shape.shapeType       = ParticleSystemShapeType.Sphere;
+        shape.radius          = 2.3f;
+        shape.radiusThickness = 1f;
+
+        FlatPortalMotesFade(ps);
+
+        ParticleSystemRenderer psRenderer =
+                body.GetComponent<ParticleSystemRenderer>();
+
+        if (psRenderer != null)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.82f, 0.76f, 1f, 0.9f), true);
+
+            if (mat != null)
+            {
+                mat.mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(psRenderer, mat);
+            }
+        }
+
+        return ps;
+    }
+
+    // The motes that march INTO the door: born on its rim, given
+    // its own forward, gone half a second later. World space, so
+    // the march is a straight line through the doorway no matter
+    // what the doorway itself is doing.
+    private static ParticleSystem FlatMapPortalMakeInflow(Transform parent)
+    {
+        GameObject body = new GameObject("RIFTIX_FlatMapPortalInflow");
+        body.transform.SetParent(parent, false);
+        body.transform.localPosition = new Vector3(0f, 0.1f, 0.05f);
+
+        ParticleSystem ps = body.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = ps.main;
+        main.loop            = true;
+        main.playOnAwake     = true;
+        main.duration        = 4f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(0.45f, 0.95f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(1.6f, 3.4f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.05f, 0.15f);
+        main.startColor      = new Color(0.74f, 0.95f, 1f, 0.9f);
+        main.gravityModifier = 0f;
+        main.maxParticles    = 60;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+        ParticleSystem.EmissionModule emission = ps.emission;
+        emission.rateOverTime = 0f;   // the ticker ramps it in
+
+        ParticleSystem.ShapeModule shape = ps.shape;
+        shape.shapeType             = ParticleSystemShapeType.Circle;
+        shape.radius                = 1.5f;
+        shape.radiusThickness       = 0f;    // born ON the rim
+        shape.randomDirectionAmount = 0.12f;
+
+        FlatPortalMotesFade(ps);
+
+        ParticleSystemRenderer psRenderer =
+                body.GetComponent<ParticleSystemRenderer>();
+
+        if (psRenderer != null)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.74f, 0.95f, 1f, 0.9f), true);
+
+            if (mat != null)
+            {
+                mat.mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(psRenderer, mat);
+            }
+        }
+
+        return ps;
+    }
+
+    // Electricity crawling the rim: born ON the rim circle,
+    // gone again in a quarter of a second, hot white-violet.
+    // The ticker only ever turns its rate up and down - the
+    // shape does the rest, and a Quest never integrates a
+    // single force.
+    private static ParticleSystem FlatMapPortalMakeArcs(Transform parent)
+    {
+        GameObject body = new GameObject("RIFTIX_FlatMapPortalArcs");
+        body.transform.SetParent(parent, false);
+        body.transform.localPosition = new Vector3(0f, 0f, 0.02f);
+
+        ParticleSystem ps = body.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = ps.main;
+        main.loop            = true;
+        main.playOnAwake     = true;
+        main.duration        = 2f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(0.10f, 0.34f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.25f, 1.1f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.03f, 0.10f);
+        main.startColor      = new Color(0.94f, 0.88f, 1f, 1f);
+        main.gravityModifier = 0f;
+        main.maxParticles    = 46;
+        main.simulationSpace = ParticleSystemSimulationSpace.Local;
+
+        ParticleSystem.EmissionModule emission = ps.emission;
+        emission.rateOverTime = 0f;   // the ticker ramps it in
+
+        ParticleSystem.ShapeModule shape = ps.shape;
+        shape.shapeType             = ParticleSystemShapeType.Circle;
+        shape.radius                = 1.65f;
+        shape.radiusThickness       = 0f;    // born ON the rim
+        shape.randomDirectionAmount = 0.5f;
+
+        FlatPortalMotesFade(ps);
+
+        ParticleSystemRenderer psRenderer =
+                body.GetComponent<ParticleSystemRenderer>();
+
+        if (psRenderer != null)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.94f, 0.88f, 1f, 1f), true);
+
+            if (mat != null)
+            {
+                mat.mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(psRenderer, mat);
+            }
+        }
+
+        return ps;
+    }
+
+    // The floor vents what the door is standing in: pale wisps
+    // born flat on the ground, given an upward normal by the
+    // shape's own rotation, rising and dying. The base of a
+    // real tear would be smoking - this is the same idea with
+    // light instead of smoke.
+    private static ParticleSystem FlatMapPortalMakeVent(Transform parent)
+    {
+        GameObject body = new GameObject("RIFTIX_FlatMapPortalVent");
+        body.transform.SetParent(parent, false);
+        body.transform.localPosition = new Vector3(0f, -1.68f, 0f);
+
+        ParticleSystem ps = body.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = ps.main;
+        main.loop            = true;
+        main.playOnAwake     = true;
+        main.duration        = 3f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(0.8f, 1.9f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.30f, 0.85f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.10f, 0.34f);
+        main.startColor      = new Color(0.80f, 0.86f, 1f, 0.55f);
+        main.gravityModifier = 0f;
+        main.maxParticles    = 34;
+        main.simulationSpace = ParticleSystemSimulationSpace.Local;
+
+        ParticleSystem.EmissionModule emission = ps.emission;
+        emission.rateOverTime = 0f;   // the ticker ramps it in
+
+        ParticleSystem.ShapeModule shape = ps.shape;
+        shape.shapeType       = ParticleSystemShapeType.Circle;
+        shape.radius          = 1.35f;
+        shape.radiusThickness = 1f;
+        shape.rotation        = new Vector3(-90f, 0f, 0f);   // normal up
+
+        FlatPortalMotesFade(ps);
+
+        ParticleSystemRenderer psRenderer =
+                body.GetComponent<ParticleSystemRenderer>();
+
+        if (psRenderer != null)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.80f, 0.86f, 1f, 0.55f), true);
+
+            if (mat != null)
+            {
+                mat.mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(psRenderer, mat);
+            }
+        }
+
+        return ps;
+    }
+
+    // The doorway. It stands in the ROOM, not on the slab, but it
+    // is hung off the map root all the same - the close destroys
+    // the root, the root destroys the door, and nothing but the
+    // handles are left for the teardowns to clear.
+    private static void FlatMapPortalOpen(bool intoMap)
+    {
+        if (flatMap == null)
+            return;
+
+        // One door at a time. A second open would orphan the first -
+        // still a child of the root, still drawn, but with no
+        // handles left to animate it or to answer a step through it.
+        if (flatMapPortal != null)
+            Object.Destroy(flatMapPortal);
+
+        // Which trip this door is for - into the map, or back
+        // home - and a generation stamp, so a timer armed for a
+        // door that has since been replaced never opens one over
+        // the top of a newer session.
+        flatMapPortalMode = intoMap ? 0 : 1;
+        flatMapPortalGen++;
+
+        Transform bodyT = null;
+        Vector3  body   = Vector3.zero;
+
+        if (GorillaTagger.Instance != null
+            && GorillaTagger.Instance.bodyCollider != null)
+        {
+            bodyT = GorillaTagger.Instance.bodyCollider.transform;
+            body   = bodyT.position;
+        }
+
+        // No body to stand a door in front of. The way IN falls
+        // back to dropping the player straight onto the slab (a
+        // map you cannot reach would be worse than a map that
+        // does not ask nicely); the way HOME simply does not
+        // open - the button keeps working as the escape hatch.
+        if (bodyT == null)
+        {
+            if (intoMap)
+                ConsoleUtils.TeleportPlayer(FlatMapCentre + Vector3.up * 1.6f);
+
+            return;
+        }
+
+        // Which way you are facing, flattened to the floor: the door
+        // stands square across your own path, so it is something you
+        // walk INTO rather than something you have to go round.
+        Camera cam  = Camera.main;
+        Vector3 fwd = cam != null ? cam.transform.forward : bodyT.forward;
+
+        fwd.y = 0f;
+
+        if (fwd.sqrMagnitude < 0.0001f)
+            fwd = Vector3.forward;
+
+        fwd.Normalize();
+
+        // How far in front. A wall pulls the door in front of it;
+        // anything belonging to YOU is passed over, so a hand swung
+        // through the probe cannot hang the door on a fingertip.
+        float dist = 3.4f;
+
+        if (Physics.Raycast(body + fwd * 0.55f + Vector3.up * 0.35f,
+                fwd, out RaycastHit wall, 5f, ~0,
+                QueryTriggerInteraction.Ignore)
+            && !FlatMapPortalOwnRig(wall.collider))
+        {
+            float from = 0.55f + wall.distance;
+
+            // Closer than arm's reach is you, not the room: the door
+            // keeps its full distance rather than obeying a knuckle.
+            if (from > 1.7f)
+                dist = Mathf.Clamp(from - 0.5f, 2.1f, 3.4f);
+        }
+
+        // The floor it stands on, probed from above the spot and
+        // refused if what comes back is your own rig, is ABOVE you
+        // (you are under a platform and the floor you are standing
+        // on is the right answer), or is a long way down (you are at
+        // an edge, and there is no floor there at all).
+        Vector3 feet   = body + fwd * dist;
+        float   floorY = body.y - 1.05f;
+
+        if (Physics.Raycast(feet + Vector3.up * 2.2f, Vector3.down,
+                out RaycastHit ground, 6.5f, ~0,
+                QueryTriggerInteraction.Ignore)
+            && !FlatMapPortalOwnRig(ground.collider)
+            && ground.point.y < body.y + 0.4f
+            && ground.point.y > body.y - 6f)
+            floorY = ground.point.y;
+
+        Vector3 centre = new Vector3(feet.x, floorY + 1.75f, feet.z);
+
+        GameObject portal = new GameObject("RIFTIX_FlatMapPortal");
+        portal.transform.SetParent(flatMap.transform, false);
+        portal.transform.position  = centre;
+        portal.transform.rotation = Quaternion.LookRotation(fwd);
+
+        // Where it stands, exactly: the ticker's sway is
+        // measured from these two and never accumulated, or the
+        // door would end up drifting across the room over a
+        // long enough stare.
+        flatMapPortalHomePos = centre;
+        flatMapPortalHomeRot = portal.transform.rotation;
+
+        flatMapPortal        = portal;
+        flatMapPortalPos     = centre;
+        flatMapPortalFwd     = fwd;
+        flatMapPortalRight   = Vector3.Cross(Vector3.up, fwd).normalized;
+        flatMapPortalFloor   = floorY;
+        flatMapPortalAt      = Time.time;
+        flatMapPortalArmedAt = Time.time + 0.9f;
+        // Which side of the door you are actually STANDING on:
+        // the door goes up ahead of you, so you start behind its
+        // plane - and a door that assumed the opposite would
+        // count your standing still as a crossing and swallow
+        // you the moment it finished arming.
+        flatMapPortalSide    =
+                Vector3.Dot(body - centre, fwd) >= 0f ? 1f : -1f;
+        flatMapPortalUsed    = false;
+
+        // The five painted panels.
+        flatMapPortalPart    = new GameObject[FlatMapPortalPartPos.Length];
+        flatMapPortalPartMat = new Material[FlatMapPortalPartPos.Length];
+
+        for (int i = 0; i < FlatMapPortalPartPos.Length; i++)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(1f, 1f, 1f, 0f), true);
+
+            Texture2D tex = i == 0 ? Bfg10kRingTexture()
+                          : i == FlatMapPortalVeil ? FlatMapPortalVeilTexture()
+                          : i >= 3 ? Bfg10kGlowTexture()
+                          : FlatMapPortalTexture();
+
+            // The throw lies FLAT, out across your side of the
+            // floor; everything else stands square in the door.
+            Quaternion partRot = i == FlatMapPortalThrow
+                    ? Quaternion.LookRotation(Vector3.up, Vector3.forward)
+                    : Quaternion.identity;
+
+            flatMapPortalPartMat[i] = mat;
+            flatMapPortalPart[i]    = FlatMapPortalQuad(
+                    portal.transform, "RIFTIX_FlatMapPortalPart" + i,
+                    FlatMapPortalPartPos[i], FlatMapPortalPartSize[i],
+                    partRot, mat, tex);
+
+            if (flatMapPortalPart[i] == null)
+                flatMapPortalPartMat[i] = null;
+        }
+
+        // The spill on the floor, three centimetres up so it never
+        // fights the ground for the same pixels.
+        flatMapPortalPoolMat = FinaleTransparentMaterial(
+                new Color(1f, 1f, 1f, 0f), true);
+        flatMapPortalPool    = FlatMapPortalQuad(portal.transform,
+                "RIFTIX_FlatMapPortalPool", new Vector3(0f, -1.72f, 0f),
+                new Vector3(6f, 6f, 1f),
+                Quaternion.LookRotation(Vector3.up, Vector3.forward),
+                flatMapPortalPoolMat, Bfg10kGlowTexture());
+
+        if (flatMapPortalPool == null)
+            flatMapPortalPoolMat = null;
+
+        // Two rings walking outward from the threshold for as long
+        // as the door stands - the floor's way of saying the door is
+        // still open.
+        flatMapPortalWave    = new GameObject[2];
+        flatMapPortalWaveMat = new Material[2];
+
+        for (int i = 0; i < 2; i++)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(1f, 1f, 1f, 0f), true);
+
+            flatMapPortalWaveMat[i] = mat;
+            flatMapPortalWave[i]    = FlatMapPortalQuad(portal.transform,
+                    "RIFTIX_FlatMapPortalWave" + i,
+                    new Vector3(0f, -1.71f, 0f), Vector3.one,
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward),
+                    mat, Bfg10kRingTexture());
+
+            if (flatMapPortalWave[i] == null)
+                flatMapPortalWaveMat[i] = null;
+        }
+
+        // The two clouds of motes.
+        flatMapPortalSwirl  = FlatMapPortalMakeSwirl(portal.transform);
+        flatMapPortalInflow = FlatMapPortalMakeInflow(portal.transform);
+        flatMapPortalArcs   = FlatMapPortalMakeArcs(portal.transform);
+        flatMapPortalVent   = FlatMapPortalMakeVent(portal.transform);
+
+        NotifiLib.SendNotification(
+                "<color=grey>[</color><color=green>MAP</color><color=grey>]</color> " +
+                (intoMap
+                    ? "A doorway tore open in front of you - walk INTO it to step onto the flat map."
+                    : "The way HOME tore open in front of you - walk through it to leave the flat map."));
+    }
+
+    // The burst the doorway leaves behind when you step through it:
+    // a ring of its own light thrown out across the floor where you
+    // were standing. Short, loud, and gone - punctuation, not
+    // weather.
+    private static IEnumerator FlatMapPortalBurst(GameObject wave,
+            Material mat)
+    {
+        if (wave == null || mat == null)
+            yield break;
+
+        float born = Time.time;
+        const float life = 1.5f;
+
+        while (wave != null && Time.time - born < life && flatMap != null)
+        {
+            float k = (Time.time - born) / life;
+            float e = 1f - (1f - k) * (1f - k);   // ease-out
+
+            wave.transform.localScale = Vector3.one * (3f + 40f * e);
+            mat.color = new Color(0.82f, 0.72f, 1f,
+                    Mathf.Clamp01(0.75f * (1f - k) * (1f - k)));
+
+            yield return null;
+        }
+
+        if (wave != null)
+            Object.Destroy(wave);
+
+        if (mat != null)
+            Object.Destroy(mat);
+    }
+
+    // The door shuts the way it opened, in reverse: the column goes
+    // first, then the middle, the rim is last to leave, and the
+    // whole thing is drawn back into the seam it came out of. Runs
+    // while the map stays open - you are standing on it by now - so
+    // it clears its own handles when it is done.
+    private static IEnumerator FlatMapPortalCollapse()
+    {
+        float born = Time.time;
+        const float life = 0.8f;
+
+        while (flatMapPortal != null && Time.time - born < life
+               && flatMap != null)
+        {
+            float k = 1f - (Time.time - born) / life;   // 1 -> 0
+            float e = k * k;
+
+            flatMapPortal.transform.localScale =
+                    new Vector3(1f, 1f, Mathf.Max(0.02f, e));
+
+            if (flatMapPortalPartMat != null)
+            {
+                for (int i = 0; i < flatMapPortalPartMat.Length; i++)
+                {
+                    Material m = flatMapPortalPartMat[i];
+
+                    if (m == null || i >= FlatMapPortalPartTint.Length)
+                        continue;
+
+                    Color tint = FlatMapPortalPartTint[i];
+                    float a = FlatMapPortalPartAlpha[i] * e
+                            * (i == 4 ? 0.4f : 1f);   // the column goes first
+
+                    m.color = new Color(tint.r, tint.g, tint.b,
+                            Mathf.Clamp01(a));
+                }
+            }
+
+            if (flatMapPortalPoolMat != null)
+                flatMapPortalPoolMat.color = new Color(0.58f, 0.50f, 1f,
+                        Mathf.Clamp01(0.3f * e));
+
+            if (flatMapPortalWaveMat != null)
+            {
+                for (int i = 0; i < flatMapPortalWaveMat.Length; i++)
+                {
+                    Material m = flatMapPortalWaveMat[i];
+
+                    if (m != null)
+                        m.color = new Color(0.72f, 0.66f, 1f, 0.4f * e);
+                }
+            }
+
+            yield return null;
+        }
+
+        if (flatMapPortal != null)
+            Object.Destroy(flatMapPortal);
+
+        // The handles go either way: the map outlives the door (you
+        // are standing on it now), and a stale handle here would
+        // have the ticker animating a doorway that is already scrap.
+        flatMapPortal        = null;
+        flatMapPortalPart    = null;
+        flatMapPortalPartMat = null;
+        flatMapPortalPool    = null;
+        flatMapPortalPoolMat = null;
+        flatMapPortalWave    = null;
+        flatMapPortalWaveMat = null;
+        flatMapPortalSwirl   = null;
+        flatMapPortalInflow  = null;
+        flatMapPortalArcs    = null;
+        flatMapPortalVent    = null;
+    }
+
+    // AFTER THE CROSSING: the door is picked up and set down
+    // behind the player's back - on the slab for the way in, in
+    // the room for the way out - turned around so its swirl
+    // faces the way they just came. Turning around then shows
+    // the doorway zip shut in front of them, instead of a
+    // collapse playing out in a place they are no longer
+    // standing in.
+    private static void FlatMapPortalRelocateBehind()
+    {
+        if (flatMapPortal == null)
+            return;
+
+        Transform bodyT = null;
+
+        if (GorillaTagger.Instance != null
+            && GorillaTagger.Instance.bodyCollider != null)
+            bodyT = GorillaTagger.Instance.bodyCollider.transform;
+
+        if (bodyT == null)
+            return;
+
+        Vector3 body = bodyT.position;
+
+        Camera cam  = Camera.main;
+        Vector3 fwd = cam != null ? cam.transform.forward : bodyT.forward;
+
+        fwd.y = 0f;
+
+        if (fwd.sqrMagnitude < 0.0001f)
+            fwd = Vector3.forward;
+
+        fwd.Normalize();
+
+        // Two and a half metres behind the shoulder, standing on
+        // whatever is under that spot - the slab just arrived on,
+        // or the floor of the room just arrived in.
+        Vector3 spot   = body - fwd * 2.5f;
+        float   floorY = body.y - 1.05f;
+
+        if (Physics.Raycast(spot + Vector3.up * 2.2f, Vector3.down,
+                out RaycastHit ground, 6.5f, ~0,
+                QueryTriggerInteraction.Ignore)
+            && !FlatMapPortalOwnRig(ground.collider)
+            && ground.point.y < body.y + 0.4f
+            && ground.point.y > body.y - 6f)
+            floorY = ground.point.y;
+
+        Vector3 centre = new Vector3(spot.x, floorY + 1.75f, spot.z);
+
+        flatMapPortal.transform.position    = centre;
+        flatMapPortal.transform.rotation   = Quaternion.LookRotation(-fwd);
+        flatMapPortal.transform.localScale = Vector3.one;
+
+        // Re-homed: the sway starts measuring from the new
+        // standing spot the moment the door lands behind you.
+        flatMapPortalHomePos = centre;
+        flatMapPortalHomeRot = flatMapPortal.transform.rotation;
+
+        flatMapPortalPos   = centre;
+        flatMapPortalFwd   = -fwd;
+        flatMapPortalRight = Vector3.Cross(Vector3.up, -fwd).normalized;
+        flatMapPortalFloor = floorY;
+    }
+
+    // The way home does not jump up the instant you land on the
+    // slab - you get a few seconds there first, and then it tears
+    // open in front of you wherever you happen to be standing and
+    // waits. A closed map means nothing to arm; a replaced door
+    // (generation moved on) means this timer belongs to history.
+    private static IEnumerator FlatMapPortalReturnArm()
+    {
+        int gen = flatMapPortalGen;
+
+        yield return new WaitForSeconds(3f);
+
+        if (flatMap != null && flatMapPortal == null
+            && flatMapPortalGen == gen)
+            FlatMapPortalOpen(false);
+    }
+
+    // Going home: the door shuts behind you where you are
+    // standing, and the moment it is gone the map comes down
+    // with it - sky, post, gun and all - so the room is whole
+    // again the instant the last of the doorway fades. The
+    // generation stamp stops a button-mash that built a NEW map
+    // during the shutdown from having it closed out from under
+    // it by this door's dying breath.
+    private static IEnumerator FlatMapPortalReturnClose()
+    {
+        int gen = flatMapPortalGen;
+
+        yield return FlatMapPortalCollapse();
+
+        if (flatMap != null && flatMapPortalGen == gen)
+            RemoveFlatMap();
+    }
+
+    // Stepping through. The door lets go of you in one frame: a
+    // ring of light thrown out across the floor, the motes that were
+    // circling it let out all at once, and then the room is
+    // replaced by the yard. It closes behind the burst - a way in
+    // that stays open is a way you fall out of.
+    private static void FlatMapPortalCross()
+    {
+        if (flatMapPortalUsed || flatMapPortal == null)
+            return;
+
+        flatMapPortalUsed = true;
+
+        bool intoMap = flatMapPortalMode == 0;
+        bool home    = !intoMap && flatMapHasReturn;
+
+        // THROUGH FIRST: the player changes worlds, and only then
+        // is the doorway set down behind their back - so the
+        // shutdown is something they watch over their shoulder,
+        // not something playing out in a place they have left.
+        if (intoMap)
+            ConsoleUtils.TeleportPlayer(FlatMapCentre + Vector3.up * 1.6f);
+        else if (flatMapHasReturn)
+            ConsoleUtils.TeleportPlayer(flatMapReturn);
+
+        FlatMapPortalRelocateBehind();
+
+        Vector3 at = flatMapPortalPos;
+
+        // The burst itself: thrown out of the doorway in every
+        // direction, which is the one moment the door gives anything
+        // back to the room instead of taking from it.
+        BfgParticleCloud(at, 54, new Color(0.86f, 0.76f, 1f, 0.95f),
+                new ParticleSystem.MinMaxCurve(4f, 13f),
+                new ParticleSystem.MinMaxCurve(0.18f, 0.85f),
+                1.2f, 0.15f, false);
+
+        // And the wave it leaves on the floor.
+        Material waveMat = FinaleTransparentMaterial(
+                new Color(0.82f, 0.72f, 1f, 0.75f), true);
+
+        if (waveMat != null)
+        {
+            waveMat.mainTexture = Bfg10kRingTexture();
+
+            GameObject wave = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(wave.GetComponent<Collider>());
+            wave.name = "RIFTIX_FlatMapPortalBurst";
+            wave.transform.SetParent(flatMap.transform, false);
+            wave.transform.position = new Vector3(at.x,
+                    flatMapPortalFloor + 0.05f, at.z);
+            wave.transform.rotation = Quaternion.LookRotation(
+                    Vector3.up, Vector3.forward);
+            wave.transform.localScale = Vector3.one * 3f;
+
+            SetFxMaterial(wave.GetComponent<Renderer>(), waveMat);
+
+            CoroutineManager.Instance.StartCoroutine(
+                    FlatMapPortalBurst(wave, waveMat));
+        }
+
+        if (intoMap)
+        {
+            // Shut the door behind your back, then start the
+            // clock on the way home opening in front of you.
+            CoroutineManager.Instance.StartCoroutine(FlatMapPortalCollapse());
+            CoroutineManager.Instance.StartCoroutine(FlatMapPortalReturnArm());
+
+            NotifiLib.SendNotification(
+                    "<color=grey>[</color><color=green>MAP</color><color=grey>]</color> " +
+                    "Through the door - you are standing on the flat map. " +
+                    "The way home opens in front of you in a moment.");
+        }
+        else if (home)
+        {
+            // Shut the door behind your back IN THE ROOM, and
+            // the moment it is gone the map comes down with it.
+            CoroutineManager.Instance.StartCoroutine(FlatMapPortalReturnClose());
+
+            NotifiLib.SendNotification(
+                    "<color=grey>[</color><color=green>MAP</color><color=grey>]</color> " +
+                    "Through the door - you are back where you started, " +
+                    "and the map is closing behind you.");
+        }
+        else
+        {
+            // No home recorded (no body when the map was built):
+            // shut the door and leave the map standing - the
+            // button still gets the player out.
+            CoroutineManager.Instance.StartCoroutine(FlatMapPortalCollapse());
+        }
+    }
+
+    public static void SpawnFlatMap()
+    {
+        if (flatMap == null)
+            BuildFlatMap();
+
+        if (flatMap == null)
+        {
+            SetSwitchOff("Flat Map");
+
+            if (!Preferences.RestoringButtonStates)
+                NotifiLib.SendNotification("Flat map failed to build - press again.");
+
+            return;
+        }
+
+        // Remember where you were so the button can put you back.
+        if (GorillaTagger.Instance != null && GorillaTagger.Instance.bodyCollider != null)
+        {
+            flatMapReturn    = GorillaTagger.Instance.bodyCollider.transform.position;
+            flatMapHasReturn = true;
+        }
+
+        // During a state restore at login the map appears but the
+        // player stays put - being yanked into the void on join
+        // would be a bug, not a feature. The gun is not auto-placed
+        // either: the BFG button's own restore owns it then.
+        if (Preferences.RestoringButtonStates)
+            return;
+
+        // The map is up whether this press came from the Console
+        // Assets switch or the menu's own button - keep the switch
+        // honest so pressing it next takes you home instead of
+        // building a second map over the first.
+        MarkFlatMapButton(true);
+
+        // Every other client running this menu comes too: tell the
+        // room the map is open, and anyone with the mod builds the
+        // same slab and steps onto it beside you. Same channel the
+        // other Console commands ride, so no listener to leak. No
+        // coordinates travel: FlatMapCentre and friends are constants
+        // every client derives identically, so the message is just a
+        // doorbell - and a receiver never rings it back, or the room
+        // would echo until nobody could move.
+        if (!flatMapFromRoom)
+        {
+            GTConsole.ExecuteCommand("flatmap-open", ReceiverGroup.Others);
+
+            // Only claim the room was told when there is a room to
+            // tell - solo in a private void, the map is yours alone.
+            if (PhotonNetwork.InRoom)
+                NotifiLib.SendNotification(
+                        "<color=grey>[</color><color=green>MAP</color><color=grey>]</color> " +
+                        "Told the room the flat map is open - every modded player is walking over.");
+        }
+
+        // You are not DRAGGED to the slab any more: a doorway tears
+        // open a few metres in front of you and you walk into it.
+        // (If there is no body to stand it in front of,
+        // FlatMapPortalOpen drops you straight onto the slab
+        // instead - a map you cannot reach would be worse than a
+        // map that does not ask nicely.)
+        FlatMapPortalOpen(true);
+
+        // The gun goes on its base by itself, whether it has to be
+        // born here or dragged over from where it was already standing.
+        // SpawnBfg10k gates on CanSpawn and says why if it cannot
+        // (not in a room / not admin) - exactly like its own button.
+        bfg10kPlantOverride    = true;
+        bfg10kPlantOverridePos = FlatMapCentre + FlatMapRoof;
+        bfg10kPlantOverrideFwd = FlatMapGunFwd;
+
+        if (bfg10kAssetId < 0)
+            SpawnBfg10k();
+        else
+            Bfg10kPlantToRoof();
+
+        bfg10kPlantOverride = false;
+        flatMapSpawnedBfg   = bfg10kAssetId >= 0;
+
+        if (flatMapSpawnedBfg)
+        {
+            NotifiLib.SendNotification(
+                    "Flat map open: BFG 10000 standing on the base roof, barrel at the mountain - press A to charge. Its beam CARVES whatever it hits here: crater, hot glow, scorch. Stairs up the west wall, door facing you.");
+        }
+        else
+        {
+            // Say WHY the roof is empty rather than leaving the map
+            // to look broken. Assets are a room feature - without a
+            // room, or without admin, the gun cannot exist - and a
+            // map that silently has no gun on it reads as a bug in
+            // the map instead of a rule about assets.
+            NotifiLib.SendNotification(
+                    "<color=grey>[</color><color=green>MAP</color><color=grey>]</color> " +
+                    "The map is up, but the BFG 10000 could not be placed on the roof - " +
+                    "assets need a room and Console admin. Join a room and press the " +
+                    "BFG button; it will plant itself on the roof from here.");
+        }
+
+        // The pose above is a REQUEST, not a fact: the asset is not in
+        // the table until its bundle finishes downloading, a late
+        // joiner replays the spawn, and anything that touches the
+        // asset in that window leaves it standing where it was born
+        // instead of on the roof - one floor below, a hundred metres
+        // off, or back in the room you came from. So watch it for the
+        // first few seconds and PUT IT BACK. One vector compare twice
+        // a second, and it stops the moment the gun agrees with us.
+        CoroutineManager.Instance.StartCoroutine(FlatMapBfg10kRoofFit());
+    }
+
+    // Re-send the roof pose to an ALREADY STANDing gun. The map used
+    // to leave it where it was planted - which, if that was the room
+    // floor, meant a map with no gun on it at all, fourteen hundred
+    // metres and a wall of far-clip away. Now it is carried up with
+    // you, and because we moved it, the map owns it: RemoveFlatMap
+    // takes it down with the roof rather than stranding it in the sky.
+    private static void Bfg10kPlantToRoof()
+    {
+        if (bfg10kAssetId < 0 || !Bfg10kPlantPose())
+            return;
+
+        GTConsole.ExecuteCommand("asset-setposition", ReceiverGroup.All,
+                bfg10kAssetId, bfg10kPlacedPos);
+        GTConsole.ExecuteCommand("asset-setrotation", ReceiverGroup.All,
+                bfg10kAssetId, bfg10kPlacedRot);
+        GTConsole.ExecuteCommand("asset-setscale", ReceiverGroup.All,
+                bfg10kAssetId, Vector3.one * Bfg10kScale);
+    }
+
+    // The watch on the roof pose. Runs a few seconds, looks at where
+    // the gun ACTUALLY is, and drags it back if it is more than six
+    // metres from where it belongs - six metres being far more than
+    // any deliberate aim slide moves the pivot, and far less than the
+    // distance to anywhere it could have wrongly landed. Exits early
+    // the first time it sees the gun home, so it can never end up
+    // fighting the player's own aiming after the map has settled.
+    private static IEnumerator FlatMapBfg10kRoofFit()
+    {
+        Vector3    want = FlatMapCentre + FlatMapRoof
+                          + Vector3.up * Bfg10kHalfHigh;
+        Quaternion rot  = Quaternion.LookRotation(FlatMapGunFwd);
+
+        float giveUp = Time.time + 12f;
+        bool  home   = false;
+
+        while (flatMap != null && !home && Time.time < giveUp)
+        {
+            int id = bfg10kAssetId;
+
+            if (id >= 0 && Alive(id))
+            {
+                Transform body = GTConsole.ConsoleAssets[id].AssetObject
+                                        .transform;
+
+                if ((body.position - want).sqrMagnitude > 36f)
+                {
+                    bfg10kPlaced    = true;
+                    bfg10kPlacedPos = want;
+                    bfg10kPlacedRot = rot;
+                    bfg10kGroundY   = FlatMapCentre.y + FlatMapRoof.y;
+                    bfg10kPlantPos  = want;
+                    bfg10kAimSet    = false;
+
+                    GTConsole.ExecuteCommand("asset-setposition",
+                            ReceiverGroup.All, id, want);
+                    GTConsole.ExecuteCommand("asset-setrotation",
+                            ReceiverGroup.All, id, rot);
+                }
+                else
+                {
+                    home = true;
+                }
+            }
+
+            yield return new WaitForSeconds(0.5f);
+        }
+    }
+
+    // Hold the far clip while the map is open: the loop above is
+    // started once from BuildFlatMap, re-asserts the distance
+    // twice a second against whatever the game resets it to, and
+    // hands the room's own value back the moment the map is gone.
+    private static IEnumerator FlatMapFarClipHold()
+    {
+        while (flatMap != null)
+        {
+            Camera cam = flatMapFarCam != null
+                    ? flatMapFarCam
+                    : (flatMapFarCam = Camera.main);
+
+            if (cam != null)
+            {
+                if (!flatMapFarSaved)
+                {
+                    flatMapSavedFarClip = cam.farClipPlane;
+                    flatMapFarSaved     = true;
+                }
+
+                if (cam.farClipPlane < flatMapFarClipWant)
+                    cam.farClipPlane = flatMapFarClipWant;
+            }
+
+            yield return new WaitForSeconds(0.5f);
+        }
+
+        farClipHolding = false;
+        FlatMapFarClipRestore();
+    }
+
+    private static void FlatMapFarClipRestore()
+    {
+        if (!flatMapFarSaved)
+            return;
+
+        Camera cam = flatMapFarCam != null
+                ? flatMapFarCam
+                : (flatMapFarCam = Camera.main);
+
+        // Only ever pull the clip BACK: if the room runs a longer
+        // view than it had when the map opened, that is its own
+        // setting and not ours to undo.
+        if (cam != null && cam.farClipPlane > flatMapSavedFarClip)
+            cam.farClipPlane = flatMapSavedFarClip;
+
+        flatMapFarSaved = false;
+        flatMapFarCam   = null;
+    }
+
+    public static void RemoveFlatMap()
+    {
+        if (flatMap == null)
+            return;
+
+        // Standing on it? Go home first - falling through a floor
+        // that just deleted itself is not a feature.
+        if (flatMapHasReturn &&
+            GorillaTagger.Instance != null &&
+            GorillaTagger.Instance.bodyCollider != null)
+        {
+            Vector3 body = GorillaTagger.Instance.bodyCollider.transform.position;
+
+            if ((body - FlatMapCentre).sqrMagnitude < 600f * 600f)
+                ConsoleUtils.TeleportPlayer(flatMapReturn);
+        }
+
+        // The gun WE put on the roof goes with the roof - it must
+        // not be left standing on nothing. (If you already turned
+        // the BFG off yourself, bfg10kAssetId is -1 and this skips.)
+        //
+        // The flag covers the gun the map spawned. The distance
+        // check covers one you planted BY HAND while standing on the
+        // slab - which now also lands on the roof - so it does not
+        // get left hanging in mid-air where the roof used to be. A
+        // gun out in the room is a kilometre away and untouched.
+        if (flatMapSpawnedBfg
+            || (bfg10kAssetId >= 0 && bfg10kPlaced
+                && (bfg10kPlantPos - FlatMapCentre).sqrMagnitude
+                   < 400f * 400f))
+        {
+            if (bfg10kAssetId >= 0)
+                RemoveBfg10k();
+
+            flatMapSpawnedBfg = false;
+        }
+
+        // Scorches, cracks and crater glows are children of the
+        // root - gone with it - but the bookkeeping must not
+        // outlive them. The terrain-hit memory goes too: the
+        // next map starts with no dents marked for the hole.
+        flatMapScorches.Clear();
+        flatMapDebris.Clear();
+        flatMapHits.Clear();
+        bfg10kPlanetHits.Clear();
+
+        // The space sky goes back to the room's own: planets and
+        // stars are children of the root (destroyed with it), but
+        // RenderSettings belongs to the world.
+        if (flatMapSkySaved)
+        {
+            RenderSettings.skybox        = flatMapSavedSkybox;
+            RenderSettings.ambientMode   = flatMapSavedAmbientMode;
+            RenderSettings.ambientLight  = flatMapSavedAmbient;
+            flatMapSkySaved              = false;
+        }
+
+        // Post comes down WITH the sky - it is part of the same
+        // "the world looks different here" contract, and it puts the
+        // camera's flag back to the value it read on the way in.
+        FlatMapPostDown();
+
+        // The view distance too - the room gets its own clip
+        // plane back the same moment it gets its sky back.
+        FlatMapFarClipRestore();
+
+        Object.Destroy(flatMap);
+
+        flatMap          = null;
+        flatMapHasReturn = false;
+
+        // The ambience went with the root; the fields only held the
+        // handles the ticking coroutine was reading. The meteor
+        // material is NOT a child of anything - it is shared by
+        // every streak and outlives them - so it is dropped here.
+        flatMapAmbStrobe    = null;
+        flatMapAmbStrobeMat = null;
+        flatMapAmbRing      = null;
+        flatMapAmbRingMat   = null;
+        flatMapAmbShaft     = null;
+        flatMapAmbShaftMat  = null;
+        flatMapAmbBeam      = null;
+        flatMapAmbBeamMat   = null;
+        flatMapAmbPool      = null;
+        flatMapAmbPoolMat   = null;
+        flatMapAmbPostLight = null;
+        flatMapAmbSpot      = null;
+        flatMapAmbHaze      = null;
+        flatMapAmbHazeMat   = null;
+        flatMapAmbHazeHome  = null;
+
+        flatMapRail          = null;
+        flatMapRailMat       = null;
+        flatMapSweep         = null;
+        flatMapSweepMat      = null;
+        flatMapBeacon        = null;
+        flatMapBeaconMat     = null;
+        flatMapBeaconPool    = null;
+        flatMapBeaconPoolMat = null;
+        flatMapFloodArm      = null;
+        flatMapFloodMat      = null;
+        flatMapFloodPos      = null;
+        flatMapBootAt        = 0f;
+
+        // The masts are ordinary lit geometry, not FX - nothing
+        // tracks their material, so it is freed by hand here or it
+        // leaks one copy per map open for the rest of the session.
+        if (flatMapMastMat != null)
+            Object.Destroy(flatMapMastMat);
+
+        flatMapMastMat = null;
+        flatMapLastBodyT     = 0f;
+        flatMapKickCool      = 0f;
+        flatMapStepCool      = 0f;
+        flatMapGlint         = null;
+        flatMapGlintMat      = null;
+        flatMapGlintPhase    = null;
+        flatMapSteamMat      = null;
+        flatMapWin           = null;
+        flatMapWinMat        = null;
+        flatMapDoor          = null;
+        flatMapDoorMat       = null;
+        flatMapDoorPool      = null;
+        flatMapDoorPoolMat   = null;
+        flatMapDoorSpill     = null;
+        flatMapDoorSpillMat  = null;
+        flatMapDish          = null;
+        flatMapDishLamp      = null;
+        flatMapDishLampMat   = null;
+        flatMapDrift         = null;
+        flatMapDriftMat      = null;
+        flatMapDriftHome     = null;
+        flatMapEdge          = null;
+        flatMapEdgeMat       = null;
+
+        // The drama layer went with the root too - every piece is a
+        // child of it and every material is tracked by the cleaner,
+        // which frees it as its object dies. Only the handles are
+        // left to drop, plus the dust devils' lists and the flash
+        // clock, so a rebuild starts from a clean slate.
+        flatMapAurora     = null;
+        flatMapAuroraMat  = null;
+        flatMapSun        = null;
+        flatMapSunMat     = null;
+        flatMapSunHalo    = null;
+        flatMapSunHaloMat = null;
+        flatMapConduit    = null;
+        flatMapConduitMat = null;
+        flatMapSurvey     = null;
+        flatMapSurveyMat  = null;
+        flatMapTwinkle    = null;
+        flatMapTwinkleMat = null;
+        flatMapTwinkleHome = null;
+
+        flatMapWhirl.Clear();
+        flatMapWhirlHome.Clear();
+        flatMapWhirlMat.Clear();
+
+        flatMapPlanetHalo.Clear();
+        flatMapPlanetHaloMat.Clear();
+        flatMapPlanetHaloTint.Clear();
+        flatMapPlanetPos.Clear();
+        flatMapPlanetRadius.Clear();
+
+        // The worlds themselves and the camera ghosts: the bodies
+        // went with the root, the ghosts are children of it - only
+        // the handles are left, and a stale one here would have the
+        // next map spinning a destroyed planet.
+        flatMapPlanetBody.Clear();
+        flatMapPlanetSpinSp.Clear();
+
+        flatMapFlare.Clear();
+        flatMapFlareMat.Clear();
+        flatMapFlareOff.Clear();
+        flatMapFlareTint.Clear();
+
+        flatMapStarDome = null;
+
+        // The sky's added furniture: children of the root, so they
+        // die with it - only the handles go, and a stale one here
+        // would have the next map animating a destroyed cloud.
+        flatMapCompanion    = null;
+        flatMapCompanionMat = null;
+        flatMapNebula       = null;
+        flatMapNebulaMat    = null;
+        flatMapHorizon      = null;
+        flatMapHorizonMat   = null;
+        flatMapSatPivot     = null;
+        flatMapSatellite    = null;
+        flatMapSatMat       = null;
+        flatMapMoonPool     = null;
+        flatMapMoonPoolMat  = null;
+
+        // The doorway went with the root too - it was hung off it
+        // even though it stood in the room - so only the handles are
+        // left. Used or not, the next map starts with a fresh door.
+        flatMapPortal        = null;
+        flatMapPortalPart    = null;
+        flatMapPortalPartMat = null;
+        flatMapPortalPool    = null;
+        flatMapPortalPoolMat = null;
+        flatMapPortalWave    = null;
+        flatMapPortalWaveMat = null;
+        flatMapPortalSwirl   = null;
+        flatMapPortalInflow  = null;
+        flatMapPortalArcs    = null;
+        flatMapPortalVent    = null;
+        flatMapPortalUsed    = false;
+
+        flatMapAmbientLit = false;
+        flatMapFlashUntil = 0f;
+
+        if (flatMapStreakMat != null)
+            Object.Destroy(flatMapStreakMat);
+
+        flatMapStreakMat = null;
+        flatMapEmbers.Clear();
+    }
+
+    // ---------------------------------------------------------------------
+    // MAP AMBIENCE - the moon while nobody is shooting it.
+    //
+    // The slab was built and then just SAT there: a grey plane under a
+    // star sphere, correct and completely inert. These are the three
+    // things that make it feel like a place with air in it - regolith
+    // motes drifting the length of the yard, the corner beacons
+    // strobing in sequence so the edge of the world reads from
+    // anywhere on it, and a slow breathing ring on the landing pad
+    // marking where you arrive.
+    //
+    // Everything is parented to the root, so the close takes the lot;
+    // the coroutine that animates them watches flatMap and falls over
+    // on its own the moment the map is gone.
+    // ---------------------------------------------------------------------
+
+    private static void FlatMapAmbience(Transform root)
+    {
+        // ---- the drift: a shallow sheet of motes floating across the
+        // whole slab. Moon dust does not fall - there is no air to fall
+        // through - so gravity is off and the start speed is barely a
+        // breath. Additive and pale so it catches the floodlights
+        // without veiling the stars behind it.
+        GameObject dust = new GameObject("RIFTIX_FlatMapDust");
+        dust.transform.SetParent(root, false);
+        dust.transform.localPosition = new Vector3(0f, 14f, 0f);
+
+        ParticleSystem motes = dust.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = motes.main;
+        main.loop            = true;
+        main.playOnAwake     = true;
+        main.duration        = 24f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(14f, 30f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.15f, 0.75f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.08f, 0.42f);
+        main.startColor      = new Color(0.86f, 0.92f, 1f, 0.5f);
+        main.gravityModifier = 0f;
+        main.maxParticles    = 320;
+        main.simulationSpace = ParticleSystemSimulationSpace.Local;
+
+        ParticleSystem.EmissionModule emission = motes.emission;
+        emission.rateOverTime = 26f;
+
+        ParticleSystem.ShapeModule shape = motes.shape;
+        shape.shapeType       = ParticleSystemShapeType.Sphere;
+        shape.radius          = 290f;
+        shape.radiusThickness = 1f;
+
+        ParticleSystemRenderer motesRenderer = motes.GetComponent<ParticleSystemRenderer>();
+
+        if (motesRenderer != null)
+        {
+            Material motesMat = FinaleTransparentMaterial(
+                    new Color(0.86f, 0.92f, 1f, 0.55f), true);
+
+            if (motesMat != null)
+            {
+                motesMat.mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(motesRenderer, motesMat);
+            }
+        }
+
+        // ---- the strobes: one amber cap on each corner post, lit in
+        // order around the slab so the eye can walk the perimeter by
+        // following the blink. No extra LIGHTS - four more point lights
+        // on a Quest is a frame budget the map does not need; an
+        // additive quad reads the same at these distances for free.
+        flatMapAmbStrobe    = new GameObject[4];
+        flatMapAmbStrobeMat = new Material[4];
+
+        for (int i = 0; i < 4; i++)
+        {
+            float sx = (i & 1) == 0 ? -1f : 1f;
+            float sz = (i & 2) == 0 ? -1f : 1f;
+
+            GameObject strobe = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(strobe.GetComponent<Collider>());
+            strobe.name = "RIFTIX_FlatMapStrobe";
+            strobe.transform.SetParent(root, false);
+            strobe.transform.localPosition = new Vector3(sx * 294f, 6.9f, sz * 294f);
+            strobe.transform.localScale    = Vector3.one * 3.4f;
+
+            Renderer strobeRenderer = strobe.GetComponent<Renderer>();
+
+            flatMapAmbStrobeMat[i] = strobeRenderer != null
+                    ? FinaleTransparentMaterial(new Color(1f, 0.55f, 0.12f, 0f), true)
+                    : null;
+
+            if (flatMapAmbStrobeMat[i] != null)
+            {
+                flatMapAmbStrobeMat[i].mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(strobeRenderer, flatMapAmbStrobeMat[i]);
+                flatMapAmbStrobe[i] = strobe;
+            }
+            else
+            {
+                Object.Destroy(strobe);
+                flatMapAmbStrobe[i] = null;
+            }
+        }
+
+        // ---- the pad ring: a torn wavefront lying flat where you
+        // arrive, breathing rather than spinning. It is the only
+        // green thing on a slab whose own palette is grey and amber,
+        // which is exactly why it works as a marker.
+        GameObject ring = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(ring.GetComponent<Collider>());
+        ring.name = "RIFTIX_FlatMapPadRing";
+        ring.transform.SetParent(root, false);
+        ring.transform.localPosition = new Vector3(0f, 0.22f, 0f);
+        ring.transform.rotation      = Quaternion.LookRotation(Vector3.up);
+        ring.transform.localScale    = Vector3.one * 30f;
+
+        Renderer ringRenderer = ring.GetComponent<Renderer>();
+
+        flatMapAmbRingMat = ringRenderer != null
+                ? FinaleTransparentMaterial(new Color(0.45f, 1f, 0.55f, 0.3f), true)
+                : null;
+
+        if (flatMapAmbRingMat != null)
+        {
+            flatMapAmbRingMat.mainTexture = Bfg10kRingTexture();
+            SetFxMaterial(ringRenderer, flatMapAmbRingMat);
+
+            flatMapAmbRing = ring;
+        }
+        else
+        {
+            Object.Destroy(ring);
+            flatMapAmbRing = null;
+        }
+
+        // Second pass: the weather layer - light shafts, a
+        // searchlight, floor haze. Built after the markers so it
+        // can be sure of what it is dressing.
+        FlatMapAmbWeather(root);
+
+        // Third pass: the drama - aurora, sun glare, conduits,
+        // survey rings, twinkling hero stars, dust devils.
+        FlatMapDrama(root);
+
+        // One ticker for all of it. The flag stops a rebuild from
+        // starting a second one over a still-live first. Started
+        // LAST, after every piece it animates exists - a ticker
+        // racing ahead of its own rig would just see nulls.
+        if (!flatMapAmbTicking)
+        {
+            flatMapAmbTicking = true;
+            CoroutineManager.Instance.StartCoroutine(FlatMapAmbTick());
+        }
+
+        // Meteors get their own ticker: they are EVENTS, not
+        // animation - a gap of a few seconds, then a streak burns
+        // across the dome and dies. Ends itself the moment the map
+        // does, so no ticker outlives the sky it throws stones into.
+        if (!flatMapMeteorTicking)
+        {
+            flatMapMeteorTicking = true;
+            CoroutineManager.Instance.StartCoroutine(FlatMapMeteorTick());
+        }
+    }
+
+    // The weather layer: light shafts over the corner posts, a
+    // searchlight sweeping the yard from the base roof, and haze
+    // sheets crawling over the floor. Split out of FlatMapAmbience
+    // only to keep that method readable - same root, same lifetime,
+    // torn down by the same close.
+    private static void FlatMapAmbWeather(Transform root)
+    {
+        // ---- the light POOLS: where each beacon's lamp actually
+        // lands. This is the cue that sells the whole rig as real -
+        // a lamp that blinks in mid-air is an effect, a lamp that
+        // blinks and simultaneously throws a soft disc of its own
+        // colour onto the ground it is standing on is a LIGHT. Four
+        // of them, one per post, breathing on the same clock as the
+        // strobe and the shaft so all three read as one fixture.
+        flatMapAmbPool    = new GameObject[4];
+        flatMapAmbPoolMat = new Material[4];
+
+        for (int i = 0; i < 4; i++)
+        {
+            float sx = (i & 1) == 0 ? -1f : 1f;
+            float sz = (i & 2) == 0 ? -1f : 1f;
+
+            Material poolMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.62f, 0.18f, 0f), true);
+
+            if (poolMat == null)
+            {
+                flatMapAmbPool[i]    = null;
+                flatMapAmbPoolMat[i] = null;
+                continue;
+            }
+
+            poolMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject pool = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(pool.GetComponent<Collider>());
+            pool.name = "RIFTIX_FlatMapLightPool";
+            pool.transform.SetParent(root, false);
+            pool.transform.localPosition = new Vector3(sx * 294f, 0.22f, sz * 294f);
+            pool.transform.localRotation = Quaternion.LookRotation(Vector3.up);
+            pool.transform.localScale    = new Vector3(52f, 52f, 1f);
+
+            SetFxMaterial(pool.GetComponent<Renderer>(), poolMat);
+
+            flatMapAmbPool[i]    = pool;
+            flatMapAmbPoolMat[i] = poolMat;
+        }
+
+        // ---- REAL LIGHTS. The pools and shafts above are painted
+        // light - they look right but they illuminate nothing. These
+        // are actual Unity Lights on the same four posts, breathing
+        // on the same clock, so the ground, the crates, the mountain
+        // and YOU genuinely receive amber light from them. One
+        // pooled point light per post plus a spot thrown from the
+        // base roof along the searchlight's own swing. No shadows -
+        // four shadow-casting lights in VR is a frame cost nobody
+        // would pay for ambience - but real falloff, real colour.
+        flatMapAmbPostLight = new Light[4];
+
+        for (int i = 0; i < 4; i++)
+        {
+            float sx = (i & 1) == 0 ? -1f : 1f;
+            float sz = (i & 2) == 0 ? -1f : 1f;
+
+            GameObject lampGo = new GameObject("RIFTIX_FlatMapPostLamp");
+            lampGo.transform.SetParent(root, false);
+            lampGo.transform.localPosition =
+                    new Vector3(sx * 294f, 7.5f, sz * 294f);
+
+            Light lamp = lampGo.AddComponent<Light>();
+            lamp.type          = LightType.Point;
+            lamp.color         = new Color(1f, 0.62f, 0.22f);
+            lamp.range         = 62f;
+            lamp.intensity     = 0f;
+            lamp.shadows       = LightShadows.None;
+            lamp.bounceIntensity = 0f;
+
+            flatMapAmbPostLight[i] = lamp;
+        }
+
+        // The searchlight gets a real Spot Light parented to an
+        // empty the ticker aims, so the throw and the painted sheet
+        // are the SAME beam - aimed from the same point, on the same
+        // sweep, one of them simply visible in the air.
+        GameObject spotPivot = new GameObject("RIFTIX_FlatMapSpotPivot");
+        spotPivot.transform.SetParent(root, false);
+
+        flatMapAmbSpot = spotPivot.AddComponent<Light>();
+        flatMapAmbSpot.type      = LightType.Spot;
+        flatMapAmbSpot.color     = new Color(0.78f, 0.9f, 1f);
+        flatMapAmbSpot.range     = 320f;
+        flatMapAmbSpot.spotAngle = 34f;
+        flatMapAmbSpot.intensity = 0f;
+        flatMapAmbSpot.shadows   = LightShadows.None;
+
+        // ---- THE SKY FILL. One very high, very wide, very dim warm
+        // point light standing in for sunlight bouncing off the
+        // regolith. It is what gives every box, crate and rock a lit
+        // side and a dark side - without it, flat ambient makes the
+        // whole yard read as a photograph of itself.
+        //
+        // Range is deliberately capped at 900 m: the slab is 600 m
+        // across and the room we were summoned from sits about 1400 m
+        // away, so nothing out here is ever touched by it. No
+        // shadows - one shadow-casting light over a 600 m slab in VR
+        // is a frame budget nobody should spend on ambience.
+        GameObject fillGo = new GameObject("RIFTIX_FlatMapSkyFill");
+        fillGo.transform.SetParent(root, false);
+        fillGo.transform.localPosition = new Vector3(-180f, 420f, 260f);
+
+        Light fill = fillGo.AddComponent<Light>();
+        fill.type            = LightType.Point;
+        fill.color           = new Color(1f, 0.96f, 0.9f);
+        fill.range           = 900f;
+        fill.intensity       = 0.85f;
+        fill.shadows         = LightShadows.None;
+        fill.bounceIntensity = 0f;
+
+        // ---- THE SUN, as a real Directional Light. Everything out
+        // here is URP LIT, so until now every surface only ever saw
+        // flat ambient - which is why the yard read as evenly painted
+        // rather than lit. One directional gives the whole 600 m slab
+        // a SINGLE consistent light direction: the faces turned
+        // toward the glare go warm, the faces turned away fall cool,
+        // and every crate, post and rock agrees with every other one
+        // about where the sun is. Aimed from the glare's own spot, so
+        // the painted disc on the horizon and the shading on the
+        // ground never contradict each other.
+        //
+        // Shadows OFF on purpose: a directional shadow over a slab
+        // this size in VR is the most expensive single thing that
+        // could be switched on here, and what it buys (ambient
+        // contact shadows) is not worth the frames.
+        //
+        // It is a child of the root, so it dies with the map - the
+        // room we were summoned from gets its own light back the
+        // instant the map closes, with nothing to restore because we
+        // never touched the world's.
+        GameObject sunGo = new GameObject("RIFTIX_FlatMapSunLight");
+        sunGo.transform.SetParent(root, false);
+
+        Light sunLight = sunGo.AddComponent<Light>();
+        sunLight.type            = LightType.Directional;
+        sunLight.color           = new Color(1f, 0.95f, 0.86f);
+        sunLight.intensity       = 0.95f;
+        sunLight.shadows         = LightShadows.None;
+        sunLight.bounceIntensity = 0f;
+
+        flatMapSunLight = sunLight;
+
+        // Shining FROM the glare's direction INTO the yard. The
+        // Glare hangs low, so this is nearly horizontal - which is
+        // what makes long, raking light and gives the terrain its
+        // relief instead of a top-down wash.
+        sunGo.transform.rotation = Quaternion.LookRotation(
+                -FlatMapSunLocal.normalized);
+
+        // ---- AND ITS SHADOWS. This is the single biggest step from
+        // "a lit render" to "a photograph": one low sun throwing
+        // seventy metre shadows off the mountain and the base across
+        // the regolith. Hard only, and never at full strength -
+        // shadows on an airless world are black holes, but the
+        // ambient fill here is Earthshine, so a shadow that reads as
+        // a deep blue-grey pool rather than a cut-out is the honest
+        // answer.
+        //
+        // Bias is pushed well up on purpose. The killer here is not
+        // cost, it is ACNE: an eighteen degree sun grazing a flat
+        // floor is precisely the case a shadow map stripes itself
+        // over, and the floor is already opted out of casting for
+        // that reason. Big normal bias keeps the horizontal decks
+        // clean; the price is that thin objects' shadows sit a little
+        // off their feet, which nobody has ever noticed in VR and
+        // everybody notices as banding.
+        //
+        // Wrapped, because whether the pipeline honours main-light
+        // shadows at all is a property of an asset we do not own -
+        // if it does not, this is a no-op and nothing is lost. If it
+        // does and it costs frames, it is one number to take back out.
+        try
+        {
+            if (QualitySettings.shadows == ShadowQuality.Disable)
+            {
+                flatMapSavedShadows = QualitySettings.shadows;
+                flatMapShadowsSaved = true;
+                QualitySettings.shadows = ShadowQuality.HardOnly;
+            }
+
+            sunLight.shadows          = LightShadows.Hard;
+            sunLight.shadowStrength   = 0.78f;
+            sunLight.shadowBias       = 0.1f;
+            sunLight.shadowNormalBias = 1.2f;
+        }
+        catch (System.Exception)
+        {
+            sunLight.shadows = LightShadows.None;
+            flatMapShadowsSaved = false;
+        }
+
+        // ---- the shafts: a column of light standing on each corner
+        // post, tied to the strobe below it so the blink has VOLUME
+        // and not just a bright spot. Two quads crossed, which is
+        // what makes a flat sheet read as a shaft from any angle you
+        // happen to be standing at.
+        flatMapAmbShaft    = new GameObject[4];
+        flatMapAmbShaftMat = new Material[4];
+
+        for (int i = 0; i < 4; i++)
+        {
+            float sx = (i & 1) == 0 ? -1f : 1f;
+            float sz = (i & 2) == 0 ? -1f : 1f;
+
+            Material shaftMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.6f, 0.16f, 0f), true);
+
+            if (shaftMat == null)
+            {
+                flatMapAmbShaft[i]    = null;
+                flatMapAmbShaftMat[i] = null;
+                continue;
+            }
+
+            shaftMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject group = new GameObject("RIFTIX_FlatMapShaft");
+            group.transform.SetParent(root, false);
+            group.transform.localPosition = new Vector3(sx * 294f, 30f, sz * 294f);
+
+            for (int wing = 0; wing < 2; wing++)
+            {
+                GameObject sheet = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Object.Destroy(sheet.GetComponent<Collider>());
+                sheet.name = "wing";
+                sheet.transform.SetParent(group.transform, false);
+                sheet.transform.localRotation = Quaternion.Euler(0f, wing * 90f, 0f);
+                sheet.transform.localScale = new Vector3(5f, 54f, 1f);
+
+                SetFxMaterial(sheet.GetComponent<Renderer>(), shaftMat);
+            }
+
+            flatMapAmbShaft[i]    = group;
+            flatMapAmbShaftMat[i] = shaftMat;
+        }
+
+        // ---- the searchlight: one wide sheet swung out from the
+        // base roof, sweeping the yard on a slow turn. It is the one
+        // piece of the map that MOVES with purpose, and it is what
+        // makes the base read as manned.
+        Material beamMat = FinaleTransparentMaterial(
+                new Color(0.75f, 0.88f, 1f, 0.16f), true);
+
+        if (beamMat != null)
+        {
+            beamMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject beam = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(beam.GetComponent<Collider>());
+            beam.name = "RIFTIX_FlatMapSearchlight";
+            beam.transform.SetParent(root, false);
+
+            flatMapAmbBeam    = beam;
+            flatMapAmbBeamMat = beamMat;
+
+            SetFxMaterial(beam.GetComponent<Renderer>(), beamMat);
+        }
+        else
+        {
+            flatMapAmbBeam    = null;
+            flatMapAmbBeamMat = null;
+        }
+
+        // ---- the haze: three wide, very faint sheets crawling just
+        // over the floor. On a world with no air this is not weather,
+        // it is suspended regolith catching the floodlights - which
+        // is exactly why it is low, slow and almost invisible. Its
+        // job is to give the ground plane a sense of DEPTH when you
+        // look along it.
+        flatMapAmbHaze     = new GameObject[3];
+        flatMapAmbHazeMat  = new Material[3];
+        flatMapAmbHazeHome = new Vector3[3];
+
+        for (int i = 0; i < 3; i++)
+        {
+            Material hazeMat = FinaleTransparentMaterial(
+                    new Color(0.7f, 0.78f, 0.9f, 0.055f), true);
+
+            if (hazeMat == null)
+            {
+                flatMapAmbHaze[i]    = null;
+                flatMapAmbHazeMat[i] = null;
+                continue;
+            }
+
+            hazeMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject haze = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(haze.GetComponent<Collider>());
+            haze.name = "RIFTIX_FlatMapHaze";
+            haze.transform.SetParent(root, false);
+            haze.transform.localPosition = new Vector3(
+                    Random.Range(-160f, 160f), 1.4f + i * 1.6f,
+                    Random.Range(-160f, 160f));
+            haze.transform.rotation = Quaternion.LookRotation(Vector3.up);
+            haze.transform.localScale = new Vector3(210f, 210f, 1f);
+
+            SetFxMaterial(haze.GetComponent<Renderer>(), hazeMat);
+
+            flatMapAmbHaze[i]     = haze;
+            flatMapAmbHazeMat[i]  = hazeMat;
+            flatMapAmbHazeHome[i] = haze.transform.localPosition;
+        }
+
+        // The yard was just switched on - stamp it, so every fixture
+        // below can fade itself up on its own schedule.
+        flatMapBootAt = Time.time;
+
+        // ---- the RAILS: four strips of running light pegged just
+        // inside the slab's edge, so the whole 600 metre square has a
+        // drawn boundary that is unmistakably POWERED. The dashes
+        // crawl one way on two sides and the other way on the other
+        // two, which is what stops it reading as four identical
+        // borders and starts it reading as a circuit with a
+        // direction of flow.
+        flatMapRail    = new GameObject[4];
+        flatMapRailMat = new Material[4];
+
+        Texture2D railTex = FlatMapRailTexture();
+
+        for (int i = 0; i < 4; i++)
+        {
+            Material railMat = FinaleTransparentMaterial(
+                    new Color(0.35f, 1f, 0.62f, 0f), true);
+
+            if (railMat == null)
+            {
+                flatMapRail[i]    = null;
+                flatMapRailMat[i] = null;
+                continue;
+            }
+
+            railMat.mainTexture = railTex;
+
+            GameObject rail = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(rail.GetComponent<Collider>());
+            rail.name = "RIFTIX_FlatMapRail";
+            rail.transform.SetParent(root, false);
+
+            // Two runs along X (north and south edges), two along Z.
+            // The rotations are written out rather than left to
+            // LookRotation(Vector3.up), whose up-hint is parallel to
+            // its forward and therefore picks an arbitrary basis -
+            // arbitrary here means a rail could come out running the
+            // wrong way and stick 300 metres off the slab.
+            bool alongX = (i & 1) == 0;
+
+            rail.transform.localPosition = alongX
+                    ? new Vector3(0f, 0.3f, (i < 2 ? -1f : 1f) * 292f)
+                    : new Vector3((i < 2 ? -1f : 1f) * 292f, 0.3f, 0f);
+
+            // Flat on the deck either way; only which local axis
+            // points down the slab changes.
+            rail.transform.localRotation = alongX
+                    ? Quaternion.LookRotation(Vector3.up, Vector3.forward)
+                    : Quaternion.LookRotation(Vector3.up, Vector3.right);
+            rail.transform.localScale = new Vector3(584f, 4f, 1f);
+
+            SetFxMaterial(rail.GetComponent<Renderer>(), railMat);
+
+            flatMapRail[i]    = rail;
+            flatMapRailMat[i] = railMat;
+        }
+
+        // ---- the SWEEP: one wide, soft band of light that crosses
+        // the entire yard end to end and starts again. It is the map
+        // looking for something, and it is the single cheapest way to
+        // make 600 metres of flat ground feel like it has a scale you
+        // can measure against.
+        Material sweepMat = FinaleTransparentMaterial(
+                new Color(0.6f, 0.9f, 1f, 0f), true);
+
+        if (sweepMat != null)
+        {
+            sweepMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject sweep = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(sweep.GetComponent<Collider>());
+            sweep.name = "RIFTIX_FlatMapSweep";
+            sweep.transform.SetParent(root, false);
+
+            // Long axis down world X, short axis down world Z, so the
+            // band travels the 600 metres of slab it is drawn across.
+            sweep.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward);
+            sweep.transform.localScale = new Vector3(620f, 90f, 1f);
+
+            SetFxMaterial(sweep.GetComponent<Renderer>(), sweepMat);
+
+            flatMapSweep    = sweep;
+            flatMapSweepMat = sweepMat;
+        }
+        else
+        {
+            flatMapSweep    = null;
+            flatMapSweepMat = null;
+        }
+
+        // ---- THE MASTS. Every roof fixture now STANDS on something:
+        // a lit steel column from the deck up to the lamp, so the
+        // searchlight, the beacon and the two floods read as
+        // equipment bolted to a roof instead of lights hanging in the
+        // air fifteen metres above the deck they belong to.
+        flatMapMastMat = FlatMapSurface(FlatMapGridTexture(),
+                new Color(0.52f, 0.55f, 0.58f));
+
+        FlatMapMast(root, FlatMapRoofNE);
+        FlatMapMast(root, FlatMapRoofSW);
+        FlatMapMast(root, FlatMapRoofNW);
+        FlatMapMast(root, FlatMapRoofSE);
+
+        // ---- the HAZARD BEACON: a red bar turning on a mast at the
+        // roof's SE corner. The searchlight says the base is manned;
+        // this says the base is a working site. Two crossed sheets so
+        // there is always something to see from any angle, plus a
+        // pool of its own red on the deck at the foot of its own
+        // mast, so it lights the roof it stands on.
+        GameObject beaconRoot = new GameObject("RIFTIX_FlatMapBeacon");
+        beaconRoot.transform.SetParent(root, false);
+        beaconRoot.transform.localPosition = FlatMapRoofSE;
+
+        Material beaconMat = FinaleTransparentMaterial(
+                new Color(1f, 0.16f, 0.12f, 0f), true);
+
+        if (beaconMat != null)
+        {
+            beaconMat.mainTexture = Bfg10kGlowTexture();
+
+            for (int wing = 0; wing < 2; wing++)
+            {
+                GameObject sheet = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Object.Destroy(sheet.GetComponent<Collider>());
+                sheet.name = "wing";
+                sheet.transform.SetParent(beaconRoot.transform, false);
+                sheet.transform.localRotation = Quaternion.Euler(0f, wing * 90f, 0f);
+                sheet.transform.localScale = new Vector3(26f, 9f, 1f);
+
+                SetFxMaterial(sheet.GetComponent<Renderer>(), beaconMat);
+            }
+
+            flatMapBeacon    = beaconRoot;
+            flatMapBeaconMat = beaconMat;
+        }
+        else
+        {
+            Object.Destroy(beaconRoot);
+            flatMapBeacon    = null;
+            flatMapBeaconMat = null;
+        }
+
+        Material beaconPoolMat = FinaleTransparentMaterial(
+                new Color(1f, 0.18f, 0.12f, 0f), true);
+
+        if (beaconPoolMat != null)
+        {
+            beaconPoolMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject deck = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(deck.GetComponent<Collider>());
+            deck.name = "RIFTIX_FlatMapBeaconPool";
+            deck.transform.SetParent(root, false);
+            deck.transform.localPosition = new Vector3(
+                    FlatMapRoofSE.x, FlatMapDeckTop + 0.35f, FlatMapRoofSE.z);
+            deck.transform.localRotation = Quaternion.LookRotation(Vector3.up);
+            deck.transform.localScale = new Vector3(34f, 34f, 1f);
+
+            SetFxMaterial(deck.GetComponent<Renderer>(), beaconPoolMat);
+
+            flatMapBeaconPool    = deck;
+            flatMapBeaconPoolMat = beaconPoolMat;
+        }
+        else
+        {
+            flatMapBeaconPool    = null;
+            flatMapBeaconPoolMat = null;
+        }
+
+        // ---- the FLOODLIGHTS: two wide throws raking out of masts on
+        // the SW and NW roof corners and landing on the slab, each
+        // swinging on its own clock OUTWARD, never back across the
+        // building it is mounted on. Built as a pivot at the roof
+        // point with an ARM hanging off it, because that is the only
+        // shape that can be re-aimed every frame without accumulating
+        // rotation - the arm's position and orientation are
+        // recomputed ABSOLUTELY from the yaw, so a flood that has
+        // been sweeping for an hour is exactly where an hour of
+        // sweeping says it should be.
+        flatMapFloodArm = new Transform[2];
+        flatMapFloodMat = new Material[2];
+        flatMapFloodPos = new Vector3[2];
+
+        Texture2D[] floodStrip = Bfg10kStripFrames();
+
+        for (int i = 0; i < 2; i++)
+        {
+            // One material each: two throws sharing a material would
+            // have their boil phase and their brightness fighting
+            // over the same slot every frame, and the last one to
+            // write would win - both beams would end up identical.
+            Material floodMat = FinaleTransparentMaterial(
+                    new Color(0.82f, 0.9f, 1f, 0f), true);
+
+            if (floodMat != null && floodStrip != null
+                && floodStrip.Length > 0)
+                floodMat.mainTexture = floodStrip[0];
+
+            flatMapFloodMat[i] = floodMat;
+
+            Vector3 poleAt = i == 0 ? FlatMapRoofSW : FlatMapRoofNW;
+            flatMapFloodPos[i] = poleAt;
+
+            GameObject pole = new GameObject("RIFTIX_FlatMapFlood");
+            pole.transform.SetParent(root, false);
+            pole.transform.localPosition = poleAt;
+
+            GameObject arm = new GameObject("arm");
+            arm.transform.SetParent(pole.transform, false);
+
+            if (floodMat != null)
+            {
+                // Exactly the length of the throw it draws, so the
+                // sheet starts at the lamp and ends ON the ground
+                // rather than either floating short or spearing into
+                // the regolith.
+                float reach = 78f;
+                float span  = Mathf.Sqrt(reach * reach
+                                       + poleAt.y * poleAt.y);
+
+                for (int wing = 0; wing < 2; wing++)
+                {
+                    GameObject sheet =
+                            GameObject.CreatePrimitive(PrimitiveType.Quad);
+                    Object.Destroy(sheet.GetComponent<Collider>());
+                    sheet.name = "wing";
+                    sheet.transform.SetParent(arm.transform, false);
+                    sheet.transform.localRotation =
+                            Quaternion.Euler(0f, wing * 90f, 0f);
+                    sheet.transform.localScale =
+                            new Vector3(34f, span, 1f);
+
+                    SetFxMaterial(sheet.GetComponent<Renderer>(), floodMat);
+                }
+            }
+
+            flatMapFloodArm[i] = arm.transform;
+        }
+
+        // ---- REGOLITH GLINTS. Seventy sparks scattered over the
+        // slab that flash on their own clocks and are gone before
+        // you can look straight at one. This is what the sun does to
+        // a soil made of shattered glass and iron: it does not light
+        // the ground evenly, it catches a thousand tiny mirrors and
+        // each of them fires for a fraction of a second. Flat, tiny,
+        // additive, and the single cheapest thing here that makes
+        // the floor read as a MATERIAL rather than as a surface.
+        const int glintCount = 70;
+
+        flatMapGlint      = new GameObject[glintCount];
+        flatMapGlintMat   = new Material[glintCount];
+        flatMapGlintPhase = new float[glintCount];
+
+        for (int i = 0; i < glintCount; i++)
+        {
+            Material glintMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.97f, 0.9f, 0f), true);
+
+            if (glintMat == null)
+            {
+                flatMapGlint[i]      = null;
+                flatMapGlintMat[i]   = null;
+                flatMapGlintPhase[i] = 0f;
+                continue;
+            }
+
+            glintMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject glint = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(glint.GetComponent<Collider>());
+            glint.name = "RIFTIX_FlatMapGlint";
+            glint.transform.SetParent(root, false);
+
+            // Anywhere on the slab, a hand's width above it so it
+            // never z-fights the deck it is lying on.
+            glint.transform.localPosition = new Vector3(
+                    Random.Range(-285f, 285f),
+                    Random.Range(0.3f, 0.9f),
+                    Random.Range(-285f, 285f));
+            glint.transform.localRotation = Quaternion.LookRotation(Vector3.up);
+
+            float size = Random.Range(0.7f, 2.2f);
+            glint.transform.localScale = new Vector3(size, size, 1f);
+
+            SetFxMaterial(glint.GetComponent<Renderer>(), glintMat);
+
+            flatMapGlint[i]      = glint;
+            flatMapGlintMat[i]   = glintMat;
+            flatMapGlintPhase[i] = Random.Range(0f, Mathf.PI * 2f);
+        }
+
+        // ---- ROOF STEAM. Three vents bleeding slow white off the
+        // deck, running for as long as the map is open. The base is
+        // a working installation with power and heat in it, and
+        // nothing says "occupied" faster than something quietly
+        // exhaling. Each sits on its own little cap so it reads as
+        // plumbing rather than as a hole in the air.
+        flatMapSteamMat = FinaleTransparentMaterial(
+                new Color(0.88f, 0.91f, 0.95f, 1f), true);
+
+        if (flatMapSteamMat != null)
+        {
+            flatMapSteamMat.mainTexture = Bfg10kGlowTexture();
+
+            Vector3[] ventAt =
+            {
+                new Vector3(-110f, FlatMapDeckTop + 0.8f, 45f),
+                new Vector3(-30f,  FlatMapDeckTop + 0.8f, 100f),
+                new Vector3(-60f,  FlatMapDeckTop + 0.8f, 30f),
+            };
+
+            for (int i = 0; i < ventAt.Length; i++)
+            {
+                GameObject vent = new GameObject("RIFTIX_FlatMapVent");
+                vent.transform.SetParent(root, false);
+                vent.transform.localPosition = ventAt[i];
+
+                GameObject cap =
+                        GameObject.CreatePrimitive(PrimitiveType.Cube);
+                Object.Destroy(cap.GetComponent<Collider>());
+                cap.name = "cap";
+                cap.transform.SetParent(vent.transform, false);
+                cap.transform.localScale = new Vector3(2.4f, 1.6f, 2.4f);
+
+                Renderer capBody = cap.GetComponent<Renderer>();
+
+                if (capBody != null && flatMapMastMat != null)
+                    capBody.sharedMaterial = flatMapMastMat;
+
+                ParticleSystem steam =
+                        vent.AddComponent<ParticleSystem>();
+
+                ParticleSystem.MainModule main = steam.main;
+                main.loop            = true;
+                main.playOnAwake     = true;
+                main.duration        = 4f;
+                main.startLifetime   = new ParticleSystem.MinMaxCurve(5f, 9f);
+                main.startSpeed      = new ParticleSystem.MinMaxCurve(0.9f, 2.2f);
+                main.startSize       = new ParticleSystem.MinMaxCurve(2f, 6f);
+                main.startColor      = new Color(0.9f, 0.93f, 0.97f, 0.08f);
+                main.gravityModifier = -0.02f;   // warm gas keeps lifting
+                main.maxParticles    = 36;
+                main.simulationSpace = ParticleSystemSimulationSpace.World;
+                main.scalingMode     = ParticleSystemScalingMode.Hierarchy;
+                main.cullingMode     = ParticleSystemCullingMode.AlwaysSimulate;
+
+                ParticleSystem.EmissionModule emission = steam.emission;
+                emission.rateOverTime = 4.5f;
+
+                ParticleSystem.ShapeModule shape = steam.shape;
+                shape.shapeType = ParticleSystemShapeType.Cone;
+                shape.angle     = 16f;
+                shape.radius    = 0.7f;
+
+                ParticleSystem.VelocityOverLifetimeModule lift =
+                        steam.velocityOverLifetime;
+                lift.enabled = true;
+                lift.space   = ParticleSystemSimulationSpace.World;
+                lift.x       = new ParticleSystem.MinMaxCurve(-0.4f, 0.4f);
+                lift.y       = new ParticleSystem.MinMaxCurve(0.6f, 1.7f);
+                lift.z       = new ParticleSystem.MinMaxCurve(-0.4f, 0.4f);
+
+                ParticleSystem.LimitVelocityOverLifetimeModule settle =
+                        steam.limitVelocityOverLifetime;
+                settle.enabled = true;
+                settle.limit   = 2.4f;
+                settle.dampen  = 0.6f;
+
+                ParticleSystemRenderer steamBody =
+                        vent.GetComponent<ParticleSystemRenderer>();
+
+                if (steamBody != null)
+                    SetFxMaterial(steamBody, flatMapSteamMat);
+            }
+        }
+
+        // ---- RIBBON WINDOWS. The slit between the wall's lower and
+        // upper courses, lit from inside: three sheets of warm light
+        // sitting in the band the wall already leaves open, one
+        // material each so the south one can stutter on its own
+        // clock while the others hold. Base coordinates are the
+        // wrapper's own - the walls grew by FlatMapBaseScale about
+        // (-70, 65), so the slit they were built with at y=12.75
+        // now sits at 19.1 and the 48 metre back wall spans 72.
+        flatMapWin    = new GameObject[3];
+        flatMapWinMat = new Material[3];
+
+        Vector3[] winAt =
+        {
+            new Vector3(-116.5f, 19.1f, 65f),   // back wall, runs along z
+            new Vector3(-70f, 19.1f, 30.5f),    // south wall, runs along x
+            new Vector3(-70f, 19.1f, 99.5f),    // north wall, runs along x
+        };
+
+        Quaternion[] winRot =
+        {
+            Quaternion.LookRotation(Vector3.right),
+            Quaternion.LookRotation(Vector3.forward),
+            Quaternion.LookRotation(Vector3.forward),
+        };
+
+        Vector3[] winSize =
+        {
+            new Vector3(66f, 2.0f, 1f),
+            new Vector3(90f, 2.0f, 1f),
+            new Vector3(90f, 2.0f, 1f),
+        };
+
+        for (int i = 0; i < flatMapWin.Length; i++)
+        {
+            Material winMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.86f, 0.6f, 0f), true);
+
+            if (winMat == null)
+            {
+                flatMapWin[i]    = null;
+                flatMapWinMat[i] = null;
+                continue;
+            }
+
+            winMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject pane = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(pane.GetComponent<Collider>());
+            pane.name = "RIFTIX_FlatMapWindow";
+            pane.transform.SetParent(root, false);
+            pane.transform.localPosition = winAt[i];
+            pane.transform.localRotation = winRot[i];
+            pane.transform.localScale    = winSize[i];
+
+            SetFxMaterial(pane.GetComponent<Renderer>(), winMat);
+
+            flatMapWin[i]    = pane;
+            flatMapWinMat[i] = winMat;
+        }
+
+        // ---- THE DOORWAY, in three pieces: the glow standing in
+        // the opening itself, the pool it lays on the foundation
+        // apron just outside, and the wider spill where that light
+        // falls off the edge onto the slab. Light in the air, on the
+        // deck and on the ground are never the same brightness, and
+        // one sheet doing all three is what makes a lit doorway read
+        // as a sticker instead of a room with the door open.
+        Material doorMat = FinaleTransparentMaterial(
+                new Color(1f, 0.82f, 0.55f, 0f), true);
+
+        if (doorMat != null)
+        {
+            doorMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject glow = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(glow.GetComponent<Collider>());
+            glow.name = "RIFTIX_FlatMapDoor";
+            glow.transform.SetParent(root, false);
+            glow.transform.localPosition = new Vector3(-23.4f, 9.75f, 65f);
+            glow.transform.localRotation = Quaternion.LookRotation(Vector3.right);
+            glow.transform.localScale    = new Vector3(17f, 13f, 1f);
+
+            SetFxMaterial(glow.GetComponent<Renderer>(), doorMat);
+
+            flatMapDoor    = glow;
+            flatMapDoorMat = doorMat;
+        }
+        else
+        {
+            flatMapDoor    = null;
+            flatMapDoorMat = null;
+        }
+
+        Material doorPoolMat = FinaleTransparentMaterial(
+                new Color(1f, 0.8f, 0.52f, 0f), true);
+
+        if (doorPoolMat != null)
+        {
+            doorPoolMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject pool = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(pool.GetComponent<Collider>());
+            pool.name = "RIFTIX_FlatMapDoorPool";
+            pool.transform.SetParent(root, false);
+            pool.transform.localPosition = new Vector3(-20f, 3.06f, 65f);
+            pool.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward);
+            pool.transform.localScale = new Vector3(5f, 17f, 1f);
+
+            SetFxMaterial(pool.GetComponent<Renderer>(), doorPoolMat);
+
+            flatMapDoorPool    = pool;
+            flatMapDoorPoolMat = doorPoolMat;
+        }
+        else
+        {
+            flatMapDoorPool    = null;
+            flatMapDoorPoolMat = null;
+        }
+
+        Material doorSpillMat = FinaleTransparentMaterial(
+                new Color(1f, 0.78f, 0.5f, 0f), true);
+
+        if (doorSpillMat != null)
+        {
+            doorSpillMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject spill = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(spill.GetComponent<Collider>());
+            spill.name = "RIFTIX_FlatMapDoorSpill";
+            spill.transform.SetParent(root, false);
+            spill.transform.localPosition = new Vector3(-11f, 0.35f, 65f);
+            spill.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward);
+            spill.transform.localScale = new Vector3(13f, 22f, 1f);
+
+            SetFxMaterial(spill.GetComponent<Renderer>(), doorSpillMat);
+
+            flatMapDoorSpill    = spill;
+            flatMapDoorSpillMat = doorSpillMat;
+        }
+        else
+        {
+            flatMapDoorSpill    = null;
+            flatMapDoorSpillMat = null;
+        }
+
+        // ---- THE COMM DISH. A mast in the roof's NW quadrant -
+        // clear of the gun, which runs from the centre toward +x,
+        // and clear of all four corner fixtures - carrying a tilted
+        // disc that turns on its own slow clock, with the feed
+        // lamp blinking at the focus. A base with a dish that never
+        // moves is a model; one that tracks is an installation
+        // listening to something.
+        FlatMapMast(root, new Vector3(-95f, 32f, 90f));
+
+        GameObject dishPivot = new GameObject("RIFTIX_FlatMapDish");
+        dishPivot.transform.SetParent(root, false);
+        dishPivot.transform.localPosition = new Vector3(-95f, 32.6f, 90f);
+
+        GameObject dish = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(dish.GetComponent<Collider>());
+        dish.name = "dish";
+        dish.transform.SetParent(dishPivot.transform, false);
+
+        // +58 about X, not -58: a Unity quad's face is -Z, so the
+        // negative tilt aimed the dish's FACE at the deck and its
+        // blank back at the sky. The sign that lifts the face into
+        // the sky is the positive one.
+        dish.transform.localRotation = Quaternion.Euler(58f, 0f, 0f);
+        dish.transform.localScale    = new Vector3(7f, 7f, 1f);
+
+        Renderer dishBody = dish.GetComponent<Renderer>();
+
+        if (dishBody != null && flatMapMastMat != null)
+            dishBody.sharedMaterial = flatMapMastMat;
+
+        flatMapDish = dishPivot.transform;
+
+        Material dishLampMat = FinaleTransparentMaterial(
+                new Color(1f, 0.25f, 0.18f, 0f), true);
+
+        if (dishLampMat != null)
+        {
+            dishLampMat.mainTexture = Bfg10kGlowTexture();
+
+            // The feed hangs at the dish's FOCUS, in pivot space:
+            // parented to the dish it would inherit the 7x scale
+            // and sit fifteen metres out in front of the reflector.
+            // The face normal after the +58 tilt is (0, .848, -.53).
+            GameObject feed = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(feed.GetComponent<Collider>());
+            feed.name = "feed";
+            feed.transform.SetParent(dishPivot.transform, false);
+            feed.transform.localPosition = new Vector3(0f, 2.1f, -1.3f);
+            feed.transform.localRotation = Quaternion.Euler(58f, 0f, 0f);
+            feed.transform.localScale    = new Vector3(1.4f, 1.4f, 1f);
+
+            SetFxMaterial(feed.GetComponent<Renderer>(), dishLampMat);
+
+            flatMapDishLamp    = feed;
+            flatMapDishLampMat = dishLampMat;
+        }
+        else
+        {
+            flatMapDishLamp    = null;
+            flatMapDishLampMat = null;
+        }
+
+        // ---- GROUND HAZE. Four wide sheets lying just off the
+        // regolith, each sliding on its OWN absolute path - home
+        // plus a slow sine - so they drift forever without ever
+        // wandering off the slab. Alpha is deliberately tiny: this
+        // is the dust that is always moving somewhere on a field
+        // this size, not fog.
+        flatMapDrift     = new GameObject[4];
+        flatMapDriftMat  = new Material[4];
+        flatMapDriftHome = new Vector3[4];
+
+        Vector3[] driftAt =
+        {
+            new Vector3(-150f, 1.6f, -120f),
+            new Vector3(140f,  2.2f, -150f),
+            new Vector3(170f,  1.4f, 130f),
+            new Vector3(-160f, 2.6f, 160f),
+        };
+
+        for (int i = 0; i < flatMapDrift.Length; i++)
+        {
+            Material driftMat = FinaleTransparentMaterial(
+                    new Color(0.78f, 0.8f, 0.86f, 0f), true);
+
+            if (driftMat == null)
+            {
+                flatMapDrift[i]     = null;
+                flatMapDriftMat[i]  = null;
+                flatMapDriftHome[i] = Vector3.zero;
+                continue;
+            }
+
+            driftMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject sheet = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(sheet.GetComponent<Collider>());
+            sheet.name = "RIFTIX_FlatMapDrift";
+            sheet.transform.SetParent(root, false);
+            sheet.transform.localPosition = driftAt[i];
+            sheet.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward);
+            sheet.transform.localScale = new Vector3(150f, 110f, 1f);
+
+            SetFxMaterial(sheet.GetComponent<Renderer>(), driftMat);
+
+            flatMapDrift[i]     = sheet;
+            flatMapDriftMat[i]  = driftMat;
+            flatMapDriftHome[i] = driftAt[i];
+        }
+
+        // ---- PARAPET EDGE MARKERS. Twelve amber quads laid on the
+        // parapet's top face - three a side - lit in sequence so a
+        // bright band walks the whole perimeter. The chase is what
+        // makes it read as a GUARDED roof rather than a wall with
+        // paint on it.
+        flatMapEdge    = new GameObject[12];
+        flatMapEdgeMat = new Material[12];
+
+        Vector3[] edgeAt = new Vector3[12];
+
+        for (int i = 0; i < 3; i++)
+        {
+            float x = -100f + i * 30f;
+
+            edgeAt[i]      = new Vector3(x, 29.4f, 104.4f);   // north
+            edgeAt[i + 3]  = new Vector3(x, 29.4f, 25.6f);    // south
+            edgeAt[i + 6]  = new Vector3(-121.4f, 29.4f, 45f + i * 20f); // west
+            edgeAt[i + 9]  = new Vector3(-18.6f, 29.4f, 45f + i * 20f);  // east
+        }
+
+        for (int i = 0; i < flatMapEdge.Length; i++)
+        {
+            Material edgeMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.68f, 0.22f, 0f), true);
+
+            if (edgeMat == null)
+            {
+                flatMapEdge[i]    = null;
+                flatMapEdgeMat[i] = null;
+                continue;
+            }
+
+            edgeMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject mark = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(mark.GetComponent<Collider>());
+            mark.name = "RIFTIX_FlatMapEdge";
+            mark.transform.SetParent(root, false);
+            mark.transform.localPosition = edgeAt[i];
+            mark.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward);
+            mark.transform.localScale = new Vector3(4f, 4f, 1f);
+
+            SetFxMaterial(mark.GetComponent<Renderer>(), edgeMat);
+
+            flatMapEdge[i]    = mark;
+            flatMapEdgeMat[i] = edgeMat;
+        }
+    }
+
+    // One mast, from the deck to whatever is standing on top of it.
+    // A cube rather than a quad because a mast has to have a
+    // silhouette from every side, and it takes the map's own lit
+    // surface material so it shades with the rest of the base
+    // instead of glowing like everything on the FX layer does.
+    private static Material flatMapMastMat;
+
+    private static void FlatMapMast(Transform parent, Vector3 top)
+    {
+        if (parent == null || flatMapMastMat == null)
+            return;
+
+        float h = top.y - FlatMapDeckTop;
+
+        if (h <= 0.5f)
+            return;
+
+        GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        Object.Destroy(go.GetComponent<Collider>());
+        go.name = "RIFTIX_FlatMapMast";
+        go.transform.SetParent(parent, false);
+        go.transform.localPosition = new Vector3(
+                top.x, FlatMapDeckTop + h * 0.5f, top.z);
+        go.transform.localScale = new Vector3(1.1f, h, 1.1f);
+
+        Renderer body = go.GetComponent<Renderer>();
+
+        if (body != null)
+            body.sharedMaterial = flatMapMastMat;
+    }
+
+    // The rail's own texture: a bright bar down the middle of U,
+    // broken into soft pulses along V. Scrolled along V it reads as
+    // energy running the length of the edge; the wrap is seamless
+    // because the pulses are placed on a lattice that divides the
+    // height exactly.
+    private static Texture2D flatMapRailTex;
+
+    private static Texture2D FlatMapRailTexture()
+    {
+        if (flatMapRailTex != null)
+            return flatMapRailTex;
+
+        const int w = 32;
+        const int h = 128;
+
+        flatMapRailTex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+        flatMapRailTex.wrapMode = TextureWrapMode.Repeat;
+
+        Color[] px = new Color[w * h];
+
+        for (int y = 0; y < h; y++)
+        {
+            // Four pulses a lap, each a soft bump.
+            float v    = (float)y / h * 4f;
+            float bump = Mathf.Pow(0.5f + 0.5f * Mathf.Cos(v * Mathf.PI * 2f), 3f);
+
+            for (int x = 0; x < w; x++)
+            {
+                // Narrow in U so it reads as a wire, not a road.
+                float u   = Mathf.Abs((float)x / (w - 1) - 0.5f) * 2f;
+                float bar = Mathf.Clamp01(1f - u * 1.6f);
+
+                float a = bar * (0.22f + 0.78f * bump);
+
+                px[y * w + x] = new Color(1f, 1f, 1f, a);
+            }
+        }
+
+        flatMapRailTex.SetPixels(px);
+        flatMapRailTex.Apply(false, false);
+
+        return flatMapRailTex;
+    }
+
+    // The landing kick. You drop onto a dead world and the ground
+    // answers: a ring of grit blows out from under your feet and a
+    // low puff of regolith lifts and hangs. Nothing here survives
+    // more than about two seconds - it is punctuation, not weather.
+    private static void FlatMapLandingDust(Vector3 at)
+    {
+        if (flatMap == null)
+            return;
+
+        // The ring first - it is what tells you the floor is SOLID.
+        Material ringMat = FinaleTransparentMaterial(
+                new Color(0.82f, 0.78f, 0.7f, 0.5f), true);
+
+        if (ringMat != null)
+        {
+            ringMat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject ring = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(ring.GetComponent<Collider>());
+            ring.name = "RIFTIX_FlatMapKickRing";
+            ring.transform.SetParent(flatMap.transform, false);
+            ring.transform.position = at;
+            ring.transform.rotation = Quaternion.LookRotation(Vector3.up);
+            ring.transform.localScale = Vector3.one * 2f;
+
+            SetFxMaterial(ring.GetComponent<Renderer>(), ringMat);
+
+            CoroutineManager.Instance.StartCoroutine(
+                    FlatMapKickRing(ring, ringMat));
+        }
+
+        // And the dust itself.
+        Material dustMat = FinaleTransparentMaterial(
+                new Color(0.78f, 0.75f, 0.7f, 0.5f), true);
+
+        if (dustMat == null)
+            return;
+
+        dustMat.mainTexture = Bfg10kGlowTexture();
+
+        GameObject puff = new GameObject("RIFTIX_FlatMapKickDust");
+        puff.transform.SetParent(flatMap.transform, false);
+        puff.transform.position = at;
+
+        ParticleSystem dust = puff.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = dust.main;
+        main.loop            = false;
+        main.playOnAwake     = true;
+        main.duration        = 0.5f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(1.1f, 2.4f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(3f, 9f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.5f, 2.4f);
+        main.startColor      = new Color(0.8f, 0.77f, 0.72f, 0.55f);
+        main.gravityModifier = 0.25f;   // it is kicked up, then it falls
+        main.maxParticles    = 60;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+        ParticleSystem.EmissionModule emission = dust.emission;
+        emission.rateOverTime = 0f;
+
+        ParticleSystem.ShapeModule shape = dust.shape;
+        shape.shapeType = ParticleSystemShapeType.Circle;
+        shape.radius    = 1.2f;
+
+        ParticleSystemRenderer dustRenderer =
+                dust.GetComponent<ParticleSystemRenderer>();
+
+        if (dustRenderer != null)
+            SetFxMaterial(dustRenderer, dustMat);
+
+        dust.Emit(46);
+
+        CoroutineManager.Instance.StartCoroutine(
+                FlatMapKickDust(puff, dustMat));
+    }
+
+    private static IEnumerator FlatMapKickRing(GameObject ring, Material mat)
+    {
+        if (ring == null || mat == null)
+            yield break;
+
+        float born = Time.time;
+        const float life = 1.5f;
+
+        while (ring != null && Time.time - born < life && flatMap != null)
+        {
+            float k = (Time.time - born) / life;
+            float e = 1f - (1f - k) * (1f - k);   // ease-out: fast, then settles
+
+            ring.transform.localScale = Vector3.one * (2f + 46f * e);
+            mat.color = new Color(0.82f, 0.78f, 0.7f,
+                    Mathf.Clamp01(0.5f * (1f - k) * (1f - k)));
+
+            yield return null;
+        }
+
+        if (ring != null)
+            Object.Destroy(ring);
+
+        if (mat != null)
+            Object.Destroy(mat);
+    }
+
+    private static IEnumerator FlatMapKickDust(GameObject puff, Material mat)
+    {
+        if (puff == null || mat == null)
+            yield break;
+
+        float born = Time.time;
+        const float life = 2.4f;
+
+        while (puff != null && Time.time - born < life && flatMap != null)
+        {
+            float k = 1f - (Time.time - born) / life;
+
+            mat.color = new Color(0.8f, 0.77f, 0.72f, 0.55f * k * k);
+
+            yield return null;
+        }
+
+        if (puff != null)
+            Object.Destroy(puff);
+
+        if (mat != null)
+            Object.Destroy(mat);
+    }
+
+    // A walking puff: the same idea as the landing kick with the
+    // ceremony taken out - no ring, no flare, just a handful of grit
+    // lifted off the deck by a foot that was already there. Reuses
+    // the landing's fade-out, because dust cools the same way
+    // however it was started.
+    private static void FlatMapStepDust(Vector3 at)
+    {
+        if (flatMap == null)
+            return;
+
+        Material mat = FinaleTransparentMaterial(
+                new Color(0.8f, 0.77f, 0.72f, 0.5f), true);
+
+        if (mat == null)
+            return;
+
+        mat.mainTexture = Bfg10kGlowTexture();
+
+        GameObject puff = new GameObject("RIFTIX_FlatMapStep");
+        puff.transform.SetParent(flatMap.transform, false);
+        puff.transform.position = at;
+
+        ParticleSystem dust = puff.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = dust.main;
+        main.loop            = false;
+        main.playOnAwake     = true;
+        main.duration        = 0.4f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(0.7f, 1.5f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.6f, 2.1f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.3f, 1.1f);
+        main.startColor      = new Color(0.8f, 0.77f, 0.72f, 0.5f);
+        main.gravityModifier = 0.35f;
+        main.maxParticles    = 16;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+        ParticleSystem.EmissionModule emission = dust.emission;
+        emission.rateOverTime = 0f;
+
+        ParticleSystem.ShapeModule shape = dust.shape;
+        shape.shapeType = ParticleSystemShapeType.Circle;
+        shape.radius    = 0.45f;
+
+        ParticleSystemRenderer body =
+                dust.GetComponent<ParticleSystemRenderer>();
+
+        if (body != null)
+            SetFxMaterial(body, mat);
+
+        dust.Emit(9);
+
+        CoroutineManager.Instance.StartCoroutine(
+                FlatMapKickDust(puff, mat));
+    }
+
+    // 0 before the fixture's slot in the power-up, 1 after its ramp.
+    // Returning 1 outright when there is no boot clock means a map
+    // built outside the normal path is simply lit, never dark.
+    private static float FlatMapBoot(float delay, float span)
+    {
+        if (flatMapBootAt <= 0f)
+            return 1f;
+
+        if (span <= 0f)
+            return Time.time >= flatMapBootAt + delay ? 1f : 0f;
+
+        return Mathf.Clamp01((Time.time - flatMapBootAt - delay) / span);
+    }
+
+    // ---------------------------------------------------------------------
+    // DRAMA - the sky and the floor grid. Called by FlatMapAmbience
+    // between the weather and the tickers, so everything it builds
+    // already has a root to hang from and a ticker to move it.
+    //
+    // The map was already a PLACE after the first two passes; this
+    // is what makes it a place worth LOOKING at: aurora curtains
+    // hanging over the horizon, an atmosphere ring chewed out of the
+    // middle by each planet standing in front of it, a low sun
+    // glare, six conduits of running energy bleeding out of the
+    // landing pad, two survey rings turning under it, a dozen hero
+    // stars on their own clocks, and dust devils wandering the
+    // slab. Plus the flash: a fired BFG kicks the whole yard's
+    // ambient light green for half a second.
+    // ---------------------------------------------------------------------
+
+    private static void FlatMapDrama(Transform root)
+    {
+        // ---- AURORA: three curtains hung around the horizon, each
+        // yaw-billboarded so it always presents its face to whoever
+        // is standing on the slab, each on its own colour and its
+        // own breathing clock. Curved sheets of light are the one
+        // thing a black star sky is missing.
+        flatMapAurora     = new GameObject[3];
+        flatMapAuroraMat  = new Material[3];
+
+        Texture2D curtain = FlatMapCurtainTexture();
+
+        for (int i = 0; i < 3; i++)
+        {
+            float ang = 0.4f + i * (Mathf.PI * 2f / 3f);
+
+            Vector3 home = new Vector3(Mathf.Cos(ang), 0f, Mathf.Sin(ang)) * 700f;
+            home.y = 150f + i * 55f;
+
+            Material mat = FinaleTransparentMaterial(Color.white, true);
+
+            if (mat != null)
+                mat.mainTexture = curtain;
+
+            GameObject sheet = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(sheet.GetComponent<Collider>());
+            sheet.name = "RIFTIX_FlatMapAurora";
+            sheet.transform.SetParent(root, false);
+            sheet.transform.localPosition = home;
+            sheet.transform.localScale = new Vector3(430f, 250f, 1f);
+
+            Renderer sheetRenderer = sheet.GetComponent<Renderer>();
+
+            if (mat != null && sheetRenderer != null)
+            {
+                SetFxMaterial(sheetRenderer, mat);
+
+                flatMapAurora[i]    = sheet;
+                flatMapAuroraMat[i] = mat;
+            }
+            else
+            {
+                Object.Destroy(sheet);
+
+                if (mat != null)
+                    Object.Destroy(mat);
+
+                flatMapAurora[i]    = null;
+                flatMapAuroraMat[i] = null;
+            }
+        }
+
+        // ---- NEBULA SHEETS: three enormous soft clouds hung high
+        // in the band - violet, teal and blue - so the painted sky
+        // has something that moves with PARALLAX when you walk the
+        // slab. Additive and nearly transparent: they add glow OVER
+        // the stars and can never hide one. Kept inside the dome's
+        // seven hundred sixty metres on every corner, or the star
+        // sphere would depth-clip them away.
+        flatMapNebula    = new GameObject[3];
+        flatMapNebulaMat = new Material[3];
+
+        Vector3[] nebHome =
+        {
+            new Vector3(-100f, 380f, -480f),
+            new Vector3( 260f, 420f, -380f),
+            new Vector3( 500f, 320f,  110f),
+        };
+
+        Color[] nebTint =
+        {
+            new Color(0.55f, 0.30f, 1f),
+            new Color(0.24f, 0.90f, 0.86f),
+            new Color(0.32f, 0.50f, 1f),
+        };
+
+        for (int i = 0; i < 3; i++)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(nebTint[i].r, nebTint[i].g, nebTint[i].b,
+                            0.16f), true);
+
+            GameObject sheet = FlatMapDramaQuad(root,
+                    "RIFTIX_FlatMapNebula", nebHome[i], 1f, mat,
+                    Bfg10kGlowTexture());
+
+            if (sheet != null)
+            {
+                // Wide and low rather than square: a cloud bank, not
+                // a blob. The ticker pulses these numbers together.
+                sheet.transform.localScale = new Vector3(620f, 380f, 1f);
+
+                flatMapNebula[i]    = sheet;
+                flatMapNebulaMat[i] = mat;
+            }
+            else
+            {
+                flatMapNebula[i]    = null;
+                flatMapNebulaMat[i] = null;
+            }
+        }
+
+        // ---- HORIZON WASH: six strips of violet-blue lying along
+        // the skyline, edge to edge, so ground and sky meet on a glow
+        // instead of a cut. Six hundred out and six hundred forty
+        // wide keeps every corner inside the star dome (the diagonal
+        // of that box is six hundred eighty-four, under the dome's
+        // seven hundred sixty) or the sphere would depth-clip them.
+        flatMapHorizon    = new GameObject[6];
+        flatMapHorizonMat = new Material[6];
+
+        for (int i = 0; i < 6; i++)
+        {
+            float ang = i * (Mathf.PI / 3f) + 0.5f;
+
+            Vector3 home = new Vector3(Mathf.Cos(ang), 0f,
+                    Mathf.Sin(ang)) * 600f;
+            home.y = 45f;
+
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.40f, 0.44f, 0.90f, 0.10f), true);
+
+            GameObject horizonStrip = FlatMapDramaQuad(root,
+                    "RIFTIX_FlatMapHorizon", home, 1f, mat,
+                    Bfg10kGlowTexture());
+
+            if (horizonStrip != null)
+            {
+                horizonStrip.transform.localScale =
+                        new Vector3(640f, 150f, 1f);
+
+                flatMapHorizon[i]    = horizonStrip;
+                flatMapHorizonMat[i] = mat;
+            }
+            else
+            {
+                flatMapHorizon[i]    = null;
+                flatMapHorizonMat[i] = null;
+            }
+        }
+
+        // ---- SATELLITES: two slow specks crossing the dome on
+        // tilted planes. The pivot sits at the dome's centre and the
+        // speck hangs seven hundred metres off it, so turning the
+        // pivot walks the speck along a great circle - no position
+        // maths, no drift, and the path closes on itself forever.
+        flatMapSatPivot  = new GameObject[2];
+        flatMapSatellite = new GameObject[2];
+        flatMapSatMat    = new Material[2];
+
+        Vector3[] satAxis =
+        {
+            new Vector3(0.35f, 1f, 0.20f),
+            new Vector3(-0.60f, 1f, 0.45f),
+        };
+
+        for (int i = 0; i < 2; i++)
+        {
+            GameObject pivot = new GameObject("RIFTIX_FlatMapSatPivot");
+            pivot.transform.SetParent(root, false);
+            pivot.transform.rotation = Quaternion.FromToRotation(
+                    Vector3.up, satAxis[i].normalized);
+
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.95f, 0.97f, 1f, 0.9f), true);
+
+            GameObject speck = FlatMapDramaQuad(pivot.transform,
+                    "RIFTIX_FlatMapSatellite",
+                    new Vector3(700f, 0f, 0f), 6f, mat,
+                    Bfg10kGlowTexture());
+
+            if (speck != null)
+            {
+                flatMapSatPivot[i]  = pivot;
+                flatMapSatellite[i] = speck;
+                flatMapSatMat[i]    = mat;
+            }
+            else
+            {
+                // The quad builder frees a failed material itself;
+                // the pivot is ours and would otherwise outlive it.
+                Object.Destroy(pivot);
+
+                flatMapSatPivot[i]  = null;
+                flatMapSatellite[i] = null;
+                flatMapSatMat[i]    = null;
+            }
+        }
+
+        // ---- SUN GLARE: one warm core and one very wide, very
+        // faint halo sitting just above the horizon, opposite the
+        // two worlds so nothing stacks. Pure additive, so all it
+        // adds is the suggestion of a sun the moon does not have -
+        // which is exactly the point on a black star field.
+        Vector3 sunAt = FlatMapSunLocal;
+
+        flatMapSunMat = FinaleTransparentMaterial(
+                new Color(1f, 0.93f, 0.78f, 0.85f), true);
+        flatMapSunHaloMat = FinaleTransparentMaterial(
+                new Color(1f, 0.85f, 0.62f, 0.20f), true);
+
+        flatMapSun = FlatMapDramaQuad(root, "RIFTIX_FlatMapSun",
+                sunAt, 300f, flatMapSunMat, Bfg10kGlowTexture());
+
+        flatMapSunHalo = FlatMapDramaQuad(root, "RIFTIX_FlatMapSunHalo",
+                sunAt, 760f, flatMapSunHaloMat, Bfg10kGlowTexture());
+
+        // ---- CONDUITS: six strips of running energy radiating out
+        // of the landing pad across the slab. Laid FLAT - forward is
+        // the world up and the quad's own height axis is steered
+        // along the run - and scrolled with the same boiled strip
+        // the beams use, so the same energy that fires the gun is
+        // visibly running under your feet.
+        flatMapConduit    = new GameObject[6];
+        flatMapConduitMat = new Material[6];
+
+        Texture2D strip = Bfg10kStripFrames()[0];
+
+        for (int i = 0; i < 6; i++)
+        {
+            float ang = i * (Mathf.PI / 3f) + 0.26f;
+            Vector3 dir = new Vector3(Mathf.Cos(ang), 0f, Mathf.Sin(ang));
+
+            const float len = 96f;
+
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.35f, 1f, 0.5f, 0.55f), true);
+
+            if (mat != null)
+                mat.mainTexture = strip;
+
+            GameObject run = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(run.GetComponent<Collider>());
+            run.name = "RIFTIX_FlatMapConduit";
+            run.transform.SetParent(root, false);
+            run.transform.localPosition =
+                    dir * (15f + len * 0.5f) + Vector3.up * 0.25f;
+            run.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, dir);
+            run.transform.localScale = new Vector3(3.4f, len, 1f);
+
+            Renderer runRenderer = run.GetComponent<Renderer>();
+
+            if (mat != null && runRenderer != null)
+            {
+                SetFxMaterial(runRenderer, mat);
+
+                flatMapConduit[i]    = run;
+                flatMapConduitMat[i] = mat;
+            }
+            else
+            {
+                Object.Destroy(run);
+
+                if (mat != null)
+                    Object.Destroy(mat);
+
+                flatMapConduit[i]    = null;
+                flatMapConduitMat[i] = null;
+            }
+        }
+
+        // ---- SURVEY RINGS: two torn rings lying on the pad,
+        // counter-turning. They are the map's own floor ornament -
+        // the thing that says this spot was SURVEYED rather than
+        // merely landed on.
+        flatMapSurvey    = new GameObject[2];
+        flatMapSurveyMat = new Material[2];
+
+        float[] ringRadii = { 46f, 78f };
+
+        for (int i = 0; i < 2; i++)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    i == 0
+                        ? new Color(0.4f, 1f, 0.55f, 0.5f)
+                        : new Color(0.45f, 0.85f, 1f, 0.34f), true);
+
+            if (mat != null)
+                mat.mainTexture = Bfg10kRingTexture();
+
+            GameObject ring = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(ring.GetComponent<Collider>());
+            ring.name = "RIFTIX_FlatMapSurvey";
+            ring.transform.SetParent(root, false);
+            ring.transform.localPosition = new Vector3(0f, 0.34f + i * 0.06f, 0f);
+            ring.transform.localRotation =
+                    Quaternion.LookRotation(Vector3.up, Vector3.forward);
+            ring.transform.localScale =
+                    Vector3.one * (ringRadii[i] * 2f);
+
+            Renderer ringRenderer = ring.GetComponent<Renderer>();
+
+            if (mat != null && ringRenderer != null)
+            {
+                SetFxMaterial(ringRenderer, mat);
+
+                flatMapSurvey[i]    = ring;
+                flatMapSurveyMat[i] = mat;
+            }
+            else
+            {
+                Object.Destroy(ring);
+
+                if (mat != null)
+                    Object.Destroy(mat);
+
+                flatMapSurvey[i]    = null;
+                flatMapSurveyMat[i] = null;
+            }
+        }
+
+        // ---- HERO STARS: a dozen big ones on the dome, each with
+        // its own period and phase, so the sky has a few points that
+        // visibly LIVE instead of being a painted backdrop. Full
+        // billboards - they are far enough out that yaw-only would
+        // shear them as you walk.
+        flatMapTwinkle     = new GameObject[12];
+        flatMapTwinkleMat  = new Material[12];
+        flatMapTwinkleHome = new Vector3[12];
+
+        for (int i = 0; i < 12; i++)
+        {
+            float ang = Random.Range(0f, Mathf.PI * 2f);
+            float up  = Random.Range(0.16f, 0.92f);
+
+            Vector3 dir = new Vector3(Mathf.Cos(ang) * Mathf.Sqrt(1f - up * up),
+                                      up,
+                                      Mathf.Sin(ang) * Mathf.Sqrt(1f - up * up));
+
+            Vector3 home = dir * 742f;
+            flatMapTwinkleHome[i] = home;
+
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.9f, 0.95f, 1f, 0f), true);
+
+            if (mat != null)
+                mat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject star = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(star.GetComponent<Collider>());
+            star.name = "RIFTIX_FlatMapTwinkle";
+            star.transform.SetParent(root, false);
+            star.transform.localPosition = home;
+            star.transform.localScale =
+                    Vector3.one * Random.Range(7f, 15f);
+
+            Renderer starRenderer = star.GetComponent<Renderer>();
+
+            if (mat != null && starRenderer != null)
+            {
+                SetFxMaterial(starRenderer, mat);
+
+                flatMapTwinkle[i]    = star;
+                flatMapTwinkleMat[i] = mat;
+            }
+            else
+            {
+                Object.Destroy(star);
+
+                if (mat != null)
+                    Object.Destroy(mat);
+
+                flatMapTwinkle[i]    = null;
+                flatMapTwinkleMat[i] = null;
+            }
+        }
+
+        // ---- PLANET HALOS: an atmosphere ring hugging each of the
+        // two worlds, plus a soft scatter glow just outside it.
+        // Mars gets a dusty rust limb, Earth a cold blue one - the
+        // single detail that separates a textured ball hanging in
+        // the sky from a WORLD hanging in the sky. Both billboard
+        // to the eye in full: they sit high and off-axis, so a
+        // yaw-only turn would shear them as you walk the slab.
+        flatMapPlanetHalo.Clear();
+        flatMapPlanetHaloMat.Clear();
+        flatMapPlanetHaloTint.Clear();
+
+        for (int i = 0; i < flatMapPlanetPos.Count; i++)
+        {
+            float r = i < flatMapPlanetRadius.Count
+                    ? flatMapPlanetRadius[i] : 60f;
+
+            // One limb colour per world, in the order they were
+            // built: Mars rust, Earth blue, and the hero MOON a hard
+            // white - the moon's halo runs hotter than either,
+            // because the reference sky wraps its moon in a bright
+            // white glow. The base LEVEL rides along in the tint's
+            // own alpha so the ticker breathes each ring around its
+            // own number instead of one shared constant.
+            Color[] limb =
+            {
+                new Color(1f, 0.66f, 0.42f),    // Mars: rust limb
+                new Color(0.55f, 0.8f, 1f),     // Earth: blue limb
+                new Color(0.95f, 0.98f, 1f),    // Moon: white limb
+            };
+
+            int   w      = i < limb.Length ? i : limb.Length - 1;
+            float boost  = i == 2 ? 1.5f : 1f;
+            Color tint   = limb[w];
+
+            // Tight limb ring, then a wide soft scatter outside it.
+            float[] haloScale = { r * 2.34f, r * 3.4f };
+            float[] haloAlpha = { 0.55f * boost, 0.20f * boost };
+
+            for (int k = 0; k < 2; k++)
+            {
+                Material mat = FinaleTransparentMaterial(
+                        new Color(tint.r, tint.g, tint.b, haloAlpha[k]), true);
+
+                if (mat != null)
+                    mat.mainTexture = k == 0 ? Bfg10kRingTexture()
+                                             : Bfg10kGlowTexture();
+
+                GameObject halo = FlatMapDramaQuad(root,
+                        "RIFTIX_FlatMapPlanetHalo",
+                        flatMapPlanetPos[i], haloScale[k], mat,
+                        k == 0 ? Bfg10kRingTexture() : Bfg10kGlowTexture());
+
+                if (halo != null && mat != null)
+                {
+                    flatMapPlanetHalo.Add(halo);
+                    flatMapPlanetHaloMat.Add(mat);
+                    flatMapPlanetHaloTint.Add(new Color(
+                            tint.r, tint.g, tint.b, haloAlpha[k]));
+                }
+                else if (mat != null)
+                {
+                    Object.Destroy(mat);
+                }
+            }
+        }
+
+        // ---- LENS FLARE: five ghosts strung along the line from
+        // the sun through your eye at fixed fractions of the way
+        // past you - the geometry a real lens produces. They fade in
+        // only as the sun swings INTO view (dot of your forward
+        // against the sun's direction) and go out the moment it is
+        // behind you, so you can walk into your own flare.
+        flatMapFlare.Clear();
+        flatMapFlareMat.Clear();
+        flatMapFlareOff.Clear();
+
+        float[] flareFrac  = { -0.34f, -0.16f, 0.22f, 0.52f, 0.86f };
+        float[] flareScale = { 7f, 4f, 11f, 5f, 16f };
+
+        Color[] flareTint =
+        {
+            new Color(1f, 0.86f, 0.6f, 1f),
+            new Color(0.5f, 1f, 0.72f, 1f),
+            new Color(1f, 0.62f, 0.36f, 1f),
+            new Color(0.45f, 0.85f, 1f, 1f),
+            new Color(0.62f, 1f, 0.7f, 1f),
+        };
+
+        for (int i = 0; i < flareFrac.Length; i++)
+        {
+            Material mat = FinaleTransparentMaterial(
+                    new Color(flareTint[i].r, flareTint[i].g,
+                              flareTint[i].b, 0f), true);
+
+            if (mat != null)
+                mat.mainTexture = Bfg10kGlowTexture();
+
+            GameObject ghost = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(ghost.GetComponent<Collider>());
+            ghost.name = "RIFTIX_FlatMapFlare";
+            ghost.transform.SetParent(root, false);
+
+            Renderer ghostRenderer = ghost.GetComponent<Renderer>();
+
+            if (mat != null && ghostRenderer != null)
+            {
+                SetFxMaterial(ghostRenderer, mat);
+
+                flatMapFlare.Add(ghost);
+                flatMapFlareMat.Add(mat);
+                flatMapFlareOff.Add(new Vector3(flareFrac[i], flareScale[i], 0f));
+                flatMapFlareTint.Add(flareTint[i]);
+            }
+            else
+            {
+                Object.Destroy(ghost);
+
+                if (mat != null)
+                    Object.Destroy(mat);
+            }
+        }
+
+        // ---- DUST DEVILS: two columns of regolith lifted off the
+        // floor and turned slowly, wandering the slab on long lazy
+        // paths. Simulation is WORLD space, so moving the emitter
+        // leaves the already-thrown dust standing where it was -
+        // that trailing is the whole effect.
+        flatMapWhirl.Clear();
+        flatMapWhirlHome.Clear();
+        flatMapWhirlMat.Clear();
+
+        Vector3[] whirlHomes =
+        {
+            new Vector3(-135f, 0.3f, 95f),
+            new Vector3(150f, 0.3f, -70f),
+        };
+
+        for (int i = 0; i < whirlHomes.Length; i++)
+        {
+            GameObject pivot = new GameObject("RIFTIX_FlatMapWhirl");
+            pivot.transform.SetParent(root, false);
+            pivot.transform.localPosition = whirlHomes[i];
+
+            ParticleSystem dust = pivot.AddComponent<ParticleSystem>();
+
+            ParticleSystem.MainModule main = dust.main;
+            main.loop            = true;
+            main.playOnAwake     = true;
+            main.duration        = 6f;
+            main.startLifetime   = new ParticleSystem.MinMaxCurve(4f, 9f);
+            main.startSpeed      = new ParticleSystem.MinMaxCurve(1.4f, 4.6f);
+            main.startSize       = new ParticleSystem.MinMaxCurve(0.12f, 0.6f);
+            main.startColor      = new Color(0.82f, 0.85f, 0.92f, 0.5f);
+            main.gravityModifier = 0.02f;
+            main.maxParticles    = 260;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+            ParticleSystem.EmissionModule emission = dust.emission;
+            emission.rateOverTime = 38f;
+
+            ParticleSystem.ShapeModule shape = dust.shape;
+            shape.shapeType = ParticleSystemShapeType.Cone;
+            shape.angle     = 68f;
+            shape.radius    = 6f;
+
+            ParticleSystemRenderer dustRenderer =
+                    dust.GetComponent<ParticleSystemRenderer>();
+
+            Material mat = FinaleTransparentMaterial(
+                    new Color(0.82f, 0.86f, 0.95f, 0.5f), true);
+
+            if (mat != null)
+                mat.mainTexture = Bfg10kGlowTexture();
+
+            if (dustRenderer != null && mat != null)
+            {
+                SetFxMaterial(dustRenderer, mat);
+
+                flatMapWhirl.Add(pivot);
+                flatMapWhirlHome.Add(whirlHomes[i]);
+                flatMapWhirlMat.Add(mat);
+            }
+            else
+            {
+                Object.Destroy(pivot);
+
+                if (mat != null)
+                    Object.Destroy(mat);
+            }
+        }
+    }
+
+    // One drama quad, built the same way every time: primitive,
+    // collider gone, parented to the root, material + texture
+    // assigned through the cleaner so the close frees it. Returns
+    // null when the material could not be made, having already
+    // destroyed the object - callers only store what comes back.
+    private static GameObject FlatMapDramaQuad(Transform root, string name,
+            Vector3 localPos, float size, Material mat, Texture2D tex)
+    {
+        if (mat == null)
+            return null;
+
+        if (tex != null)
+            mat.mainTexture = tex;
+
+        GameObject quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(quad.GetComponent<Collider>());
+        quad.name = name;
+        quad.transform.SetParent(root, false);
+        quad.transform.localPosition = localPos;
+        quad.transform.localScale = Vector3.one * size;
+
+        Renderer quadRenderer = quad.GetComponent<Renderer>();
+
+        if (quadRenderer == null)
+        {
+            Object.Destroy(quad);
+            Object.Destroy(mat);
+            return null;
+        }
+
+        SetFxMaterial(quadRenderer, mat);
+
+        return quad;
+    }
+
+    // The aurora's own texture: vertical ray columns of noise with
+    // the light hanging brightest near the top and dying out toward
+    // the floor, edges feathered so a curtain never shows the
+    // rectangle it is drawn on. Cached like the other baked
+    // textures - it outlives the map and the second build just
+    // picks it up.
+    private static Texture2D FlatMapCurtainTexture()
+    {
+        if (flatMapCurtainTex != null)
+            return flatMapCurtainTex;
+
+        const int size = 128;
+
+        flatMapCurtainTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        flatMapCurtainTex.wrapMode = TextureWrapMode.Clamp;
+
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            float v = y / (float)(size - 1);
+
+            // Hangs from the top: nothing at the very top edge, a
+            // bright band under it, then a long fall to nothing at
+            // the floor line.
+            float top = 1f - Mathf.Clamp01((v - 0.86f) / 0.14f);
+            float body = Mathf.Clamp01((v - 0.04f) / 0.5f);
+            float fall = Mathf.Lerp(0.25f, 1f, v);
+
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)(size - 1);
+
+                // The ray columns: high-frequency noise down one
+                // axis only, squared so the bright threads read as
+                // threads instead of a grey wash.
+                float col = Mathf.PerlinNoise(u * 26f, 4.7f);
+                col = col * col;
+
+                float edge = Mathf.Clamp01(Mathf.Min(u, 1f - u) * 7f);
+                float a = col * top * body * fall * edge;
+
+                px[y * size + x] = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
+            }
+        }
+
+        flatMapCurtainTex.SetPixels(px);
+        flatMapCurtainTex.Apply(false, true);
+
+        return flatMapCurtainTex;
+    }
+
+    private static Texture2D flatMapPortalTex;
+
+    // The doorway's own skin: two arms of filament wound round the
+    // middle - the phase runs with the ANGLE and with the radius,
+    // so the arms curve instead of lying like spokes - torn open at
+    // the rim and hollow just inside it, so the ring quad has a
+    // seam to sit in and the core can burn through the middle.
+    // White with alpha: the violet and the teal are the MATERIAL's
+    // job, the way every other glow here is tinted. Cached like the
+    // rest - the door is built once per map open.
+    private static Texture2D FlatMapPortalTexture()
+    {
+        if (flatMapPortalTex != null)
+            return flatMapPortalTex;
+
+        const int size = 128;
+
+        flatMapPortalTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        flatMapPortalTex.wrapMode = TextureWrapMode.Clamp;
+
+        float centre = (size - 1) * 0.5f;
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float dx = (x - centre) / centre;
+                float dy = (y - centre) / centre;
+                float r  = Mathf.Sqrt(dx * dx + dy * dy);
+
+                if (r > 1f)
+                {
+                    px[y * size + x] = Color.clear;
+                    continue;
+                }
+
+                float ang = Mathf.Atan2(dy, dx);
+
+                float spiral = Mathf.Sin(ang * 2f + r * 9.5f);
+                float grain  = Mathf.PerlinNoise(x * 0.09f + 5f,
+                        y * 0.09f + 7f) - 0.5f;
+
+                float filament = Mathf.Clamp01(
+                        0.5f + 0.5f * spiral + grain * 0.7f);
+
+                // Feathered rim, and a hollow just inside it.
+                float rim  = Mathf.Clamp01((1f - r) / 0.16f);
+                float hole = Mathf.Clamp01((r - 0.18f) / 0.30f);
+
+                float a = rim * hole * (0.30f + 0.70f * filament * filament);
+
+                px[y * size + x] = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
+            }
+        }
+
+        flatMapPortalTex.SetPixels(px);
+        flatMapPortalTex.Apply(false, false);
+
+        return flatMapPortalTex;
+    }
+
+    private static Texture2D flatMapPortalVeilTex;
+
+    // The veil: slow rivers of light running UP the opening -
+    // long vertical filaments, soft at every edge so no
+    // rectangle ever shows. White with alpha, tinted by the
+    // material like everything else here, and wrapped REPEAT so
+    // the ticker can scroll its UVs forever without the edges
+    // smearing into the clamp border.
+    private static Texture2D FlatMapPortalVeilTexture()
+    {
+        if (flatMapPortalVeilTex != null)
+            return flatMapPortalVeilTex;
+
+        const int w = 64;
+        const int h = 128;
+
+        flatMapPortalVeilTex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+        flatMapPortalVeilTex.wrapMode = TextureWrapMode.Repeat;
+
+        Color[] px = new Color[w * h];
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                float u = x / (float)(w - 1);
+                float v = y / (float)(h - 1);
+
+                // Long streaks: almost no frequency along Y, a
+                // slow wander along X - and a second, finer
+                // layer for the filaments inside the rivers.
+                float river = Mathf.PerlinNoise(u * 5.5f + 3f, v * 0.7f + 11f);
+                float fine  = Mathf.PerlinNoise(u * 17f + 41f, v * 2.3f + 7f);
+
+                float s = Mathf.Clamp01(river * 0.72f + fine * 0.44f - 0.18f);
+
+                // Soft on every edge: no rectangle.
+                float edge = Mathf.Clamp01((0.96f - Mathf.Abs(u - 0.5f) * 2f) / 0.3f)
+                           * Mathf.Clamp01((0.96f - Mathf.Abs(v - 0.5f) * 2f) / 0.3f);
+
+                px[y * w + x] = new Color(1f, 1f, 1f,
+                        Mathf.Clamp01(s * s * edge));
+            }
+        }
+
+        flatMapPortalVeilTex.SetPixels(px);
+        flatMapPortalVeilTex.Apply(false, false);
+
+        return flatMapPortalVeilTex;
+    }
+
+    // ---------------------------------------------------------------------
+    // POST - bloom and vignette for the duration of the map.
+    //
+    // Everything above is additive colour on flat sheets, which reads
+    // as paint until something blooms it. This stands a global URP
+    // Volume up when the map opens and takes it down when it closes,
+    // and it flips the camera's own post flag on the way in and back
+    // to whatever it WAS on the way out - not blindly true/false, so
+    // a room that ran without post keeps running without it after.
+    // Every step is guarded: if the pipeline or the camera will not
+    // answer, the map still opens, just unblooomed.
+    // ---------------------------------------------------------------------
+    private static void FlatMapPostUp()
+    {
+        if (flatMapVolume != null)
+            return;
+
+        Camera cam = Camera.main;
+
+        if (cam == null)
+            return;
+
+        try
+        {
+            // Claim the sun. RenderSettings.sun is what URP reads to
+            // decide which directional light is THE sun (shadows,
+            // specular direction, everything downstream) - so rather
+            // than competing with the room's own light on intensity,
+            // we save theirs and stand ours up in the slot for the
+            // life of the map. Restored in FlatMapPostDown, which
+            // runs on every close path including a failed build.
+            if (flatMapSunLight != null && !flatMapSunSaved)
+            {
+                flatMapSavedSun  = RenderSettings.sun;
+                flatMapSunSaved  = true;
+                RenderSettings.sun = flatMapSunLight;
+            }
+
+            // The camera flag: URP skips post entirely without it.
+            flatMapPostCam = cam.GetComponent<
+                    UnityEngine.Rendering.Universal.UniversalAdditionalCameraData>();
+
+            if (flatMapPostCam != null)
+            {
+                flatMapPostWasOn  = flatMapPostCam.renderPostProcessing;
+                flatMapPostSaved  = true;
+                flatMapPostCam.renderPostProcessing = true;
+            }
+
+            UnityEngine.Rendering.VolumeProfile profile =
+                    ScriptableObject.CreateInstance<
+                            UnityEngine.Rendering.VolumeProfile>();
+
+            flatMapProfile = profile;
+
+            // BLOOM. Threshold above the yard's ambient so the grey
+            // moonlight does not smear - only things brighter than
+            // daylight (every additive FX here, the muzzle, the beam)
+            // spill. Intensity kept in the believable band: enough
+            // that a green glow has a halo, not so much that the
+            // whole slab fogs out.
+            var bloom = profile.Add<
+                    UnityEngine.Rendering.Universal.Bloom>();
+            bloom.active                   = true;
+            bloom.threshold.Override(1.05f);
+            bloom.intensity.Override(0.68f);
+            bloom.scatter.Override(0.62f);
+            bloom.clamp.Override(14f);
+
+            // VIGNETTE. The corners fall off slightly, which is what
+            // a lens does and the single cheapest cue that says "you
+            // are looking through a camera at a PLACE".
+            var vignette = profile.Add<
+                    UnityEngine.Rendering.Universal.Vignette>();
+            vignette.active      = true;
+            vignette.intensity.Override(0.24f);
+            vignette.smoothness.Override(0.42f);
+            vignette.color.Override(new Color(0f, 0f, 0f, 1f));
+
+            // TONEMAPPING - ACES only if the option is offered by
+            // this URP version; it is what stops a hard white muzzle
+            // from clipping into paper. Guarded because not every
+            // URP ships the override on the same field.
+            try
+            {
+                var tonemap = profile.Add<
+                        UnityEngine.Rendering.Universal.Tonemapping>();
+                tonemap.active = true;
+                tonemap.mode.Override(
+                        UnityEngine.Rendering.Universal.TonemappingMode.ACES);
+            }
+            catch
+            {
+                // Older/newer URP: bloom and vignette alone still do
+                // the job. Not an error.
+            }
+
+            GameObject volumeGo = new GameObject("RIFTIX_FlatMapVolume");
+
+            flatMapVolume = volumeGo.AddComponent<
+                    UnityEngine.Rendering.Volume>();
+            flatMapVolume.isGlobal = true;
+            flatMapVolume.priority = 50f;
+            flatMapVolume.profile  = profile;
+        }
+        catch (System.Exception e)
+        {
+            UnityEngine.Debug.Log(
+                    "[RIFTIX] FlatMap post skipped: " + e.Message);
+
+            FlatMapPostDown();
+        }
+    }
+
+    private static void FlatMapPostDown()
+    {
+        // The sun goes back to whoever owned the slot before us.
+        // Unconditional on the saved flag, not on whether the light
+        // is still alive - if the map's root was destroyed first, the
+        // light is already a fake null and we would otherwise leave
+        // RenderSettings.sun pointing at nothing, which makes URP
+        // fall back to whichever directional it can find.
+        if (flatMapSunSaved)
+        {
+            RenderSettings.sun = flatMapSavedSun;
+            flatMapSavedSun    = null;
+            flatMapSunSaved    = false;
+        }
+
+        flatMapSunLight = null;
+
+        // Shadow quality goes back to whoever owned it before us.
+        // Unconditional on the flag, not on the light still being
+        // alive - the light dies with the root, the quality setting
+        // does not, and leaving it forced on would change how the
+        // ROOM we came back to renders for the rest of the session.
+        if (flatMapShadowsSaved)
+        {
+            QualitySettings.shadows = flatMapSavedShadows;
+            flatMapShadowsSaved      = false;
+        }
+
+        // Camera flag first, and only if we were the ones who
+        // changed it - a close must not write back a value this
+        // method never read.
+        if (flatMapPostSaved && flatMapPostCam != null)
+            flatMapPostCam.renderPostProcessing = flatMapPostWasOn;
+
+        flatMapPostCam    = null;
+        flatMapPostSaved  = false;
+        flatMapPostWasOn  = false;
+
+        if (flatMapVolume != null)
+        {
+            // Detach before destroying: Volume keeps a sharedProfile
+            // reference and would otherwise hold the dead asset for
+            // a frame.
+            flatMapVolume.profile = null;
+            Object.Destroy(flatMapVolume.gameObject);
+            flatMapVolume = null;
+        }
+
+        if (flatMapProfile != null)
+        {
+            Object.Destroy(flatMapProfile);
+            flatMapProfile = null;
+        }
+    }
+
+    // The meteor clock: a gap of a few seconds, then a streak burns
+    // across the dome and dies. Ends itself the moment the map does,
+    // so no ticker outlives the sky it was throwing stones into.
+    private static bool flatMapMeteorTicking;
+
+    private static IEnumerator FlatMapMeteorTick()
+    {
+        while (flatMap != null)
+        {
+            yield return new WaitForSeconds(Random.Range(3.5f, 9f));
+
+            if (flatMap == null)
+                break;
+
+            if (flatMapStreakMat == null)
+            {
+                flatMapStreakMat = FinaleTransparentMaterial(
+                        new Color(0.9f, 0.95f, 1f, 0.9f), true);
+
+                if (flatMapStreakMat != null)
+                    flatMapStreakMat.mainTexture = Bfg10kGlowTexture();
+            }
+
+            if (flatMapStreakMat == null)
+                continue;
+
+            // Spawn high and off to one side, travel across the sky
+            // and down - a shallow angle, the way real meteors read,
+            // rather than falling straight like debris.
+            Vector3 start = FlatMapCentre + new Vector3(
+                    Random.Range(-520f, 520f),
+                    Random.Range(340f, 620f),
+                    Random.Range(-520f, 520f));
+
+            Vector3 travel = new Vector3(
+                    Random.Range(-1f, 1f),
+                    Random.Range(-0.42f, -0.16f),
+                    Random.Range(-1f, 1f)).normalized * 260f;
+
+            GameObject streak = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(streak.GetComponent<Collider>());
+            streak.name = "RIFTIX_FlatMapMeteor";
+            streak.transform.SetParent(flatMap.transform, false);
+            streak.transform.position = start;
+
+            SetFxMaterial(streak.GetComponent<Renderer>(), flatMapStreakMat);
+
+            float life   = Random.Range(1.1f, 1.8f);
+            float born   = Time.time;
+            float length = Random.Range(46f, 92f);
+
+            while (Time.time - born < life && streak != null)
+            {
+                float u = (Time.time - born) / life;
+
+                Vector3 here = start + travel * u;
+
+                // Aligned to its own path and billboarded about that
+                // axis in the same call, so the streak is always a
+                // streak and never a dot seen end-on.
+                Vector3 axis   = travel.normalized;
+                Vector3 toEye  = Bfg10kEyeApprox() - here;
+                Vector3 side   = Vector3.Cross(axis, toEye);
+
+                if (side.sqrMagnitude < 0.0001f)
+                    side = Vector3.Cross(axis, Vector3.up);
+
+                streak.transform.position = here;
+                streak.transform.rotation =
+                        Quaternion.LookRotation(side.normalized, axis);
+                streak.transform.localScale =
+                        new Vector3(2.4f, length * (0.4f + 0.6f * u), 1f);
+
+                yield return null;
+            }
+
+            if (streak != null)
+                Object.Destroy(streak);
+        }
+
+        flatMapMeteorTicking = false;
+    }
+
+    // The ambience's frame: strobes chase each other around the
+    // corner posts, the pad ring breathes. Ends itself the moment the
+    // map is gone - no static state left behind, no ticker running
+    // over an empty room.
+    private static IEnumerator FlatMapAmbTick()
+    {
+        while (flatMap != null)
+        {
+            // ---- THE DOORWAY: it opens, it breathes, it notices
+            // you coming closer, and it fires the moment you
+            // actually cross its threshold. All of it is painted
+            // colour on flat sheets - no Light, because the yard
+            // has already spent the budget.
+            if (flatMapPortal != null && !flatMapPortalUsed)
+            {
+                float pAge  = Time.time - flatMapPortalAt;
+                float pFill = Mathf.Clamp01((pAge - 0.25f) / 0.8f);
+                pFill = 1f - (1f - pFill) * (1f - pFill);   // ease out
+
+                Vector3 pVec  = Bfg10kEyeApprox() - flatMapPortalPos;
+                float   pNear = Mathf.Clamp01(
+                        1f - (pVec.magnitude - 1.3f) / 5f);
+
+                // ALIVE: the whole door drifts on layered sines
+                // measured from where it STANDS - a centimetre of
+                // sway and half a degree of tilt, never
+                // accumulated, so a door left open all night is
+                // still on its mark in the morning.
+                flatMapPortal.transform.position = flatMapPortalHomePos
+                        + new Vector3(
+                                Mathf.Sin(Time.time * 0.62f) * 0.018f
+                                + Mathf.Sin(Time.time * 1.7f + 0.9f) * 0.006f,
+                                Mathf.Sin(Time.time * 0.83f + 2.1f) * 0.014f,
+                                0f);
+
+                flatMapPortal.transform.rotation = flatMapPortalHomeRot
+                        * Quaternion.Euler(
+                                Mathf.Sin(Time.time * 0.51f) * 0.5f,
+                                Mathf.Sin(Time.time * 0.73f + 1.3f) * 0.7f,
+                                Mathf.Sin(Time.time * 0.91f + 4f) * 0.4f);
+
+                // IRREGULAR: real light does not pulse on a
+                // metronome - two beats that never line up,
+                // multiplied into every panel's breath and the
+                // spill on the floor.
+                float pFlick = 0.86f + 0.14f
+                        * Mathf.Sin(Time.time * 6.7f)
+                        * Mathf.Sin(Time.time * 2.3f + 1.7f);
+
+                // The first half second is the TEAR: sparks
+                // everywhere at once, settling to a crawl.
+                float pTear = Mathf.Clamp01(1f - pAge / 0.6f);
+
+                // Opening: a seam of light first, the whole doorway
+                // a heartbeat later - and because every floor panel
+                // is a child, the spill and the rings spread out of
+                // the same seam instead of fading in beside it.
+                flatMapPortal.transform.localScale = new Vector3(
+                        1f, 1f, Mathf.Lerp(0.06f, 1f, pFill));
+
+                if (flatMapPortalPart != null
+                    && flatMapPortalPartMat != null)
+                {
+                    for (int i = 0; i < flatMapPortalPart.Length; i++)
+                    {
+                        GameObject part = flatMapPortalPart[i];
+                        Material   m    = i < flatMapPortalPartMat.Length
+                                ? flatMapPortalPartMat[i] : null;
+
+                        if (part == null || m == null
+                            || i >= FlatMapPortalPartTint.Length)
+                            continue;
+
+                        // The two sheets of swirl turn AGAINST each
+                        // other - that is what makes the doorway
+                        // read as deep instead of as two pictures
+                        // of the same swirl. Everything else only
+                        // breathes.
+                        if (i == 1 || i == 2)
+                        {
+                            part.transform.Rotate(0f, 0f,
+                                    (i == 1 ? 1f : -1f)
+                                    * (0.45f + 0.85f * pNear)
+                                    * Time.deltaTime, Space.Self);
+                        }
+
+                        // The veil's rivers run UP the opening -
+                        // a scrolling UV, which is this menu's
+                        // whole idea of a shader: offset the
+                        // texture, not the geometry.
+                        if (i == FlatMapPortalVeil)
+                            m.mainTextureOffset = new Vector2(
+                                    0f, Time.time * 0.16f);
+
+                        // The halo swells a hair when it breathes,
+                        // measured from its built size so it can
+                        // never creep out of shape.
+                        if (i == 5)
+                        {
+                            float pulse = 1f + 0.035f * Mathf.Sin(
+                                    Time.time * 0.9f);
+                            part.transform.localScale =
+                                    FlatMapPortalPartSize[i] * pulse;
+                        }
+
+                        float beat = 0.5f + 0.5f * Mathf.Sin(
+                                Time.time * (1.25f + 0.31f * i)
+                                + i * 1.9f);
+
+                        Color tint = FlatMapPortalPartTint[i];
+                        float a = FlatMapPortalPartAlpha[i] * pFill
+                                * (0.74f + 0.40f * beat)
+                                * pFlick
+                                * (1f + 0.5f * pNear);
+
+                        m.color = new Color(tint.r, tint.g, tint.b,
+                                Mathf.Clamp01(a));
+                    }
+                }
+
+                // The spill on the floor swells as it brightens,
+                // because a real light spreads when it intensifies.
+                if (flatMapPortalPool != null
+                    && flatMapPortalPoolMat != null)
+                {
+                    float swell = 6.4f + 0.55f * Mathf.Sin(
+                            Time.time * 1.05f);
+
+                    flatMapPortalPool.transform.localScale =
+                            new Vector3(swell, swell, 1f);
+
+                    flatMapPortalPoolMat.color = new Color(0.58f, 0.50f, 1f,
+                            Mathf.Clamp01((0.26f + 0.10f * Mathf.Sin(
+                                    Time.time * 1.05f + 0.7f))
+                                    * pFill * pFlick
+                                    * (1f + 0.55f * pNear)));
+                }
+
+                // Two rings walking outward for as long as the door
+                // stands, half a lap apart so there is never a
+                // moment with none on the floor.
+                if (flatMapPortalWave != null
+                    && flatMapPortalWaveMat != null)
+                {
+                    for (int i = 0; i < flatMapPortalWave.Length; i++)
+                    {
+                        GameObject w = flatMapPortalWave[i];
+                        Material   m = i < flatMapPortalWaveMat.Length
+                                ? flatMapPortalWaveMat[i] : null;
+
+                        if (w == null || m == null)
+                            continue;
+
+                        float k = Mathf.Repeat(
+                                Time.time * 0.44f + i * 0.5f, 1f);
+                        float s = 2.6f + 7.5f * k;
+
+                        w.transform.localScale = new Vector3(s, s, 1f);
+                        m.color = new Color(0.72f, 0.66f, 1f,
+                                (1f - k) * (1f - k) * 0.55f * pFill);
+                    }
+                }
+
+                // The two clouds: the orbiting ones are turned by
+                // hand (the emitter rotates, and local space takes
+                // the whole cloud with it), the marching ones are
+                // only ever let out of the rim.
+                if (flatMapPortalSwirl != null)
+                {
+                    ParticleSystem.EmissionModule swirlEmit =
+                            flatMapPortalSwirl.emission;
+                    swirlEmit.rateOverTime = 17f * pFill + 55f * pTear;
+
+                    flatMapPortalSwirl.transform.Rotate(0f, 0f,
+                            (0.35f + 0.55f * pNear) * Time.deltaTime,
+                            Space.Self);
+                }
+
+                if (flatMapPortalInflow != null)
+                {
+                    ParticleSystem.EmissionModule inflowEmit =
+                            flatMapPortalInflow.emission;
+                    inflowEmit.rateOverTime = 30f * pFill;
+                }
+
+                // The rim crawls with sparks - steady, doubling
+                // as you come close, and a flood of them for the
+                // half second the door is tearing itself open.
+                if (flatMapPortalArcs != null)
+                {
+                    ParticleSystem.EmissionModule arcEmit =
+                            flatMapPortalArcs.emission;
+                    arcEmit.rateOverTime = (5f + 24f * pNear) * pFill
+                            + 70f * pTear;
+                }
+
+                // And the floor keeps venting at the base, more
+                // of it the nearer you stand - the tear is
+                // bleeding light onto the ground it made.
+                if (flatMapPortalVent != null)
+                {
+                    ParticleSystem.EmissionModule ventEmit =
+                            flatMapPortalVent.emission;
+                    ventEmit.rateOverTime = (4f + 11f * pNear) * pFill;
+                }
+
+                // Walking in. This is a real CROSSING: the sign of
+                // your distance along the door's own axis has to
+                // change while you are still inside the doorway's
+                // width and height, so circling round the back or
+                // brushing past an edge never fires it. The side is
+                // tracked even while the door is still arming, so
+                // walking THROUGH it in the moment it opens only
+                // re-records which side you are on - the door
+                // cannot swallow you the instant it appears, and it
+                // cannot fire retroactively once it has armed.
+                if (GorillaTagger.Instance != null
+                    && GorillaTagger.Instance.bodyCollider != null)
+                {
+                    Vector3 pBody = GorillaTagger.Instance
+                            .bodyCollider.transform.position;
+                    Vector3 pDelta = pBody - flatMapPortalPos;
+
+                    float pAlong = Vector3.Dot(pDelta, flatMapPortalFwd);
+                    float pSide  = Vector3.Dot(pDelta, flatMapPortalRight);
+                    float pHigh  = pBody.y - flatMapPortalFloor;
+
+                    bool pCrossed = flatMapPortalSide * pAlong < 0f;
+
+                    flatMapPortalSide = pAlong >= 0f ? 1f : -1f;
+
+                    if (pCrossed
+                        && Time.time >= flatMapPortalArmedAt
+                        && Mathf.Abs(pSide) < 1.8f
+                        && pHigh > -0.4f && pHigh < 4.6f)
+                    {
+                        FlatMapPortalCross();
+                    }
+                }
+            }
+
+            if (flatMapAmbStrobeMat != null)
+            {
+                for (int i = 0; i < flatMapAmbStrobeMat.Length; i++)
+                {
+                    Material m = flatMapAmbStrobeMat[i];
+
+                    if (m == null)
+                        continue;
+
+                    // A short hard flash with a long dark beat between,
+                    // offset per corner so the four chase rather than
+                    // flash together.
+                    float phase = Time.time * 0.9f - i * 0.25f;
+                    float blink = Mathf.PingPong(phase, 1f);
+                    float up    = Mathf.Clamp01((blink - 0.72f) / 0.28f);
+
+                    // Stage one of the power-up: the corner markers
+                    // come up first, chasing each other to life.
+                    float boot = FlatMapBoot(i * 0.18f, 1.3f);
+
+                    m.color = new Color(1f, 0.55f, 0.12f,
+                            (blink > 0.78f ? 0.95f : 0.06f) * boot);
+                }
+            }
+
+            if (flatMapAmbRingMat != null)
+            {
+                // Two out-of-phase sines on alpha and size: the ring
+                // never sits still, but it also never reads as a
+                // blinking sign.
+                float sway = Mathf.Sin(Time.time * 0.8f);
+                float lift = Mathf.Sin(Time.time * 0.53f + 1.4f);
+
+                flatMapAmbRingMat.color = new Color(0.45f, 1f, 0.55f,
+                        Mathf.Clamp01(0.24f + 0.14f * sway));
+
+                if (flatMapAmbRing != null)
+                    flatMapAmbRing.transform.localScale =
+                            Vector3.one * (30f + 3.5f * lift);
+            }
+
+            // The REAL lamps follow the painted ones exactly - same
+            // phase, same curve - so the light landing on the ground
+            // and the light drawn in the air never disagree. Intensity
+            // is deliberately small: an ambience lamp that overpowers
+            // the moonlight looks like a police car, not a beacon.
+            if (flatMapAmbPostLight != null)
+            {
+                for (int i = 0; i < flatMapAmbPostLight.Length; i++)
+                {
+                    Light lamp = flatMapAmbPostLight[i];
+
+                    if (lamp == null)
+                        continue;
+
+                    float phase = Time.time * 0.9f - i * 0.25f;
+                    float blink = Mathf.PingPong(phase, 1f);
+                    float up    = Mathf.Clamp01((blink - 0.72f) / 0.28f);
+
+                    lamp.intensity = 2.4f * up * FlatMapBoot(0.4f, 1.6f);
+                }
+            }
+
+            // The pool on the ground take the SAME beat as the
+            // strobe above them. The lamp is never brighter than
+            // what it lights - that ratio is most of what makes a
+            // light look photographed rather than drawn - and the
+            // disc swells a little as it brightens, because a real
+            // spill spreads when it intensifies.
+            if (flatMapAmbPool != null && flatMapAmbPoolMat != null)
+            {
+                for (int i = 0; i < flatMapAmbPool.Length; i++)
+                {
+                    GameObject pool = flatMapAmbPool[i];
+                    Material   m    = flatMapAmbPoolMat[i];
+
+                    if (pool == null || m == null)
+                        continue;
+
+                    float phase = Time.time * 0.9f - i * 0.25f;
+                    float blink = Mathf.PingPong(phase, 1f);
+                    float up    = Mathf.Clamp01((blink - 0.72f) / 0.28f);
+
+                    m.color = new Color(1f, 0.62f, 0.18f,
+                            0.34f * up * FlatMapBoot(0.4f, 1.6f));
+
+                    pool.transform.localScale =
+                            new Vector3(46f + 16f * up, 46f + 16f * up, 1f);
+                }
+            }
+
+            // The shafts stand over the strobes and breathe on the
+            // SAME clock, so the flash on the post and the column
+            // above it are unmistakably one lamp rather than two
+            // effects that happen to be near each other. They face
+            // the eye on the horizontal only - a vertical sheet seen
+            // from any side is still a vertical sheet, so there is
+            // nothing to tilt.
+            if (flatMapAmbShaft != null && flatMapAmbShaftMat != null)
+            {
+                Vector3 shaftEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapAmbShaft.Length; i++)
+                {
+                    GameObject group = flatMapAmbShaft[i];
+                    Material   m     = flatMapAmbShaftMat[i];
+
+                    if (group == null || m == null)
+                        continue;
+
+                    float phase = Time.time * 0.9f - i * 0.25f;
+                    float blink = Mathf.PingPong(phase, 1f);
+                    float up    = Mathf.Clamp01((blink - 0.72f) / 0.28f);
+
+                    m.color = new Color(1f, 0.62f, 0.18f,
+                            0.30f * up * FlatMapBoot(0.2f, 1.4f));
+
+                    Vector3 toEye = shaftEye - group.transform.position;
+                    toEye.y = 0f;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        group.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    // The column stretches as it lights: a lamp
+                    // coming ON reaches, rather than just changing
+                    // brightness in place.
+                    group.transform.localScale =
+                            new Vector3(1f, 0.75f + 0.45f * up, 1f);
+                }
+            }
+
+            // The searchlight sweeps the yard from the roof's NE
+            // corner, on an ARC and never a full turn: a real light
+            // mounted on a building lights what is in FRONT of it -
+            // it does not shine through its own walls. Built as a
+            // quad lying ALONG its throw, so it only has to be yawed
+            // - and it fades with the sine of its own sweep,
+            // brightest when it swings past the eye, which is
+            // exactly how a real beam behaves.
+            if (flatMapAmbBeam != null && flatMapAmbBeamMat != null)
+            {
+                float yaw = Mathf.Deg2Rad * (FlatMapRoofYawNE
+                        + 68f * Mathf.Sin(Time.time * 0.16f));
+                Vector3 dir = new Vector3(Mathf.Sin(yaw), -0.16f, Mathf.Cos(yaw));
+
+                // The lamp's own position in MAP-LOCAL metres, taken
+                // out to world space here - the root stands at
+                // FlatMapCentre, so treating these as world numbers
+                // would hang the beam over empty void a kilometre off
+                // the slab.
+                Vector3 roof = FlatMapRoofNE;
+
+                Vector3 at = flatMap != null
+                        ? flatMap.transform.TransformPoint(
+                                roof + dir * 150f)
+                        : roof + dir * 150f;
+
+                flatMapAmbBeam.transform.position = at;
+
+                Vector3 toEye = Bfg10kEyeApprox() - at;
+                Vector3 side  = Vector3.Cross(dir, toEye);
+
+                if (side.sqrMagnitude < 0.0001f)
+                    side = Vector3.Cross(dir, Vector3.up);
+
+                flatMapAmbBeam.transform.rotation =
+                        Quaternion.LookRotation(side.normalized, dir);
+                flatMapAmbBeam.transform.localScale =
+                        new Vector3(26f, 300f, 1f);
+
+                float sweep = 0.5f + 0.5f * Mathf.Sin(yaw * 1.7f);
+
+                flatMapAmbBeamMat.color = new Color(0.75f, 0.88f, 1f,
+                        Mathf.Clamp01((0.10f + 0.10f * sweep)
+                                * FlatMapBoot(1.6f, 2.4f)));
+
+                // The real spot throws along the SAME vector, from
+                // the same roof corner - so what you see in the air
+                // and what lands on the ground are one beam.
+                if (flatMapAmbSpot != null)
+                {
+                    Vector3 at2 = flatMap != null
+                            ? flatMap.transform.TransformPoint(roof)
+                            : roof;
+
+                    flatMapAmbSpot.transform.position = at2;
+                    flatMapAmbSpot.transform.rotation =
+                            Quaternion.LookRotation(dir);
+
+                    flatMapAmbSpot.intensity =
+                            (1.7f + 0.5f * sweep) * FlatMapBoot(1.6f, 2.4f);
+                }
+            }
+
+            // The haze drifts: each sheet slides on its own slow
+            // vector and turns under itself, so the ground plane
+            // never repeats. Alpha is fixed at build - anything more
+            // here reads as fog pulsing, which no one believes.
+            if (flatMapAmbHaze != null)
+            {
+                for (int i = 0; i < flatMapAmbHaze.Length; i++)
+                {
+                    GameObject haze = flatMapAmbHaze[i];
+
+                    if (haze == null)
+                        continue;
+
+                    // Absolute from the STORED home, local space.
+                    // The old version read its own position back and
+                    // re-added the offset every frame - a random walk
+                    // that walked the sheets off the slab in about a
+                    // minute. Sines are computed from Time.time, so
+                    // the drift loops forever and never accumulates.
+                    Vector3 home = flatMapAmbHazeHome != null
+                                   && i < flatMapAmbHazeHome.Length
+                            ? flatMapAmbHazeHome[i]
+                            : haze.transform.localPosition;
+
+                    haze.transform.Rotate(0f,
+                            (i == 1 ? -1f : 1f) * 1.6f * Time.deltaTime, 0f,
+                            Space.Self);
+                    haze.transform.localPosition = home + new Vector3(
+                            Mathf.Sin(Time.time * 0.05f + i * 2.1f) * 42f, 0f,
+                            Mathf.Cos(Time.time * 0.043f + i * 1.3f) * 36f);
+                }
+            }
+
+            // ---- MOTION ON THE FLOOR: rails, sweep, beacon, and the
+            // dust your own feet throw up. All of it gated on the
+            // boot clock, so the yard powers up in stages instead of
+            // arriving finished.
+
+            // The rails: dashes crawling down each edge, opposite
+            // directions on opposite sides so the flow reads as a
+            // circuit rather than a border. Alpha also carries the
+            // boot ramp - the edges come alive LAST, after the lamps
+            // and the searchlight, which is how a yard actually gets
+            // switched on.
+            if (flatMapRail != null && flatMapRailMat != null)
+            {
+                float railBoot = FlatMapBoot(2.4f, 2.2f);
+
+                for (int i = 0; i < flatMapRail.Length; i++)
+                {
+                    Material m = flatMapRailMat[i];
+
+                    if (m == null)
+                        continue;
+
+                    Bfg10kScroll(m, (i & 1) == 0 ? 0.55f : -0.55f);
+
+                    float pulse = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * 1.1f + i * 1.57f);
+
+                    m.color = new Color(0.35f, 1f, 0.62f,
+                            Mathf.Clamp01(railBoot
+                                    * (0.34f + 0.30f * pulse)));
+                }
+            }
+
+            // The sweep: one band crossing the whole yard every
+            // sixteen seconds, with a soft ramp at each end so it
+            // fades out past the edge instead of snapping off the
+            // slab like a conveyor belt hitting a wall.
+            if (flatMapSweep != null && flatMapSweepMat != null
+                && flatMapSweepMat != null)
+            {
+                const float period = 16f;
+                float t = Mathf.Repeat(Time.time, period) / period;
+
+                // Triangle: out and back? No - one DIRECTION, then a
+                // jump. Crossing the yard once per cycle reads as a
+                // scan; crossing it back and forth reads as a wipe.
+                float z = Mathf.Lerp(-340f, 340f, t);
+
+                flatMapSweep.transform.localPosition =
+                        new Vector3(0f, 0.6f, z);
+
+                // Edge fade over the last 12% at each end.
+                float edge = Mathf.Clamp01(
+                        Mathf.Min(t, 1f - t) / 0.12f);
+
+                flatMapSweepMat.color = new Color(0.6f, 0.9f, 1f,
+                        Mathf.Clamp01(0.20f * edge * FlatMapBoot(3.2f, 2f)));
+            }
+
+            // The hazard beacon turns on the roof, and its pool of
+            // red on the deck below flickers in step - the pool is
+            // what makes the rotating bar read as a LIGHT rather
+            // than as a spinning rectangle.
+            if (flatMapBeacon != null && flatMapBeaconMat != null)
+            {
+                float beaconBoot = FlatMapBoot(4.2f, 1.8f);
+
+                flatMapBeacon.transform.Rotate(0f,
+                        78f * Time.deltaTime, 0f, Space.World);
+
+                // A hard flash twice a revolution, like a real
+                // two-bulb obstruction light.
+                float spin = flatMapBeacon.transform.eulerAngles.y;
+                float flash = Mathf.Pow(Mathf.Abs(
+                        Mathf.Cos(spin * Mathf.Deg2Rad)), 14f);
+
+                flatMapBeaconMat.color = new Color(1f, 0.16f, 0.12f,
+                        Mathf.Clamp01(beaconBoot * (0.22f + 0.70f * flash)));
+            }
+
+            if (flatMapBeaconPool != null && flatMapBeaconPoolMat != null)
+            {
+                float beaconBoot = FlatMapBoot(4.2f, 1.8f);
+                float spin = flatMapBeacon != null
+                        ? flatMapBeacon.transform.eulerAngles.y : 0f;
+                float flash = Mathf.Pow(Mathf.Abs(
+                        Mathf.Cos(spin * Mathf.Deg2Rad)), 14f);
+
+                flatMapBeaconPoolMat.color = new Color(1f, 0.18f, 0.12f,
+                        Mathf.Clamp01(beaconBoot * 0.34f * flash));
+
+                float swell = 30f + 16f * flash;
+                flatMapBeaconPool.transform.localScale =
+                        new Vector3(swell, swell, 1f);
+            }
+
+            // The floodlights rake out of the roof and swing across
+            // the deck, two of them on opposite clocks so the yard is
+            // never lit the same way twice in a row. Position and
+            // aim are recomputed absolutely from the yaw each frame
+            // - nothing accumulates, so it can sweep forever.
+            if (flatMapFloodArm != null && flatMapFloodMat != null)
+            {
+                float floodBoot = FlatMapBoot(2.0f, 2.4f);
+                Texture2D[] strip = Bfg10kStripFrames();
+
+                for (int i = 0; i < flatMapFloodArm.Length; i++)
+                {
+                    Transform arm = flatMapFloodArm[i];
+                    Material  m   = flatMapFloodMat != null
+                            && i < flatMapFloodMat.Length
+                            ? flatMapFloodMat[i] : null;
+
+                    if (arm == null || m == null)
+                        continue;
+
+                    // Outward, on an ARC: each corner light swings
+                    // about the direction pointing AWAY from the
+                    // building, so the throw never comes back across
+                    // the roof it is standing on.
+                    float baseYaw = i == 0
+                            ? FlatMapRoofYawSW : FlatMapRoofYawNW;
+
+                    float yaw = Mathf.Deg2Rad * (baseYaw
+                            + 42f * Mathf.Sin(
+                                    Time.time * (0.17f + i * 0.04f)
+                                    + i * 2.4f));
+
+                    // From the lamp head straight down to the slab:
+                    // the fall is the mast's own height, the reach is
+                    // fixed, so the sheet is always exactly as long
+                    // as the throw it draws.
+                    Vector3 poleAt = flatMapFloodPos != null
+                            && i < flatMapFloodPos.Length
+                            ? flatMapFloodPos[i] : FlatMapRoofSW;
+
+                    Vector3 off = new Vector3(
+                            Mathf.Sin(yaw) * 78f, -poleAt.y,
+                            Mathf.Cos(yaw) * 78f);
+
+                    arm.localPosition = off * 0.5f;
+                    arm.localRotation =
+                            Quaternion.FromToRotation(Vector3.up,
+                                    off.normalized);
+
+                    Bfg10kBoil(m, strip, i * 2);
+
+                    m.color = new Color(0.82f, 0.9f, 1f,
+                            Mathf.Clamp01(0.13f * floodBoot
+                                    * (0.72f + 0.28f * Mathf.Sin(
+                                            Time.time * 0.9f + i * 2.1f))));
+                }
+            }
+
+            // Your own feet: a fall onto the slab blows a ring of
+            // grit out and kicks dust up, and just WALKING kicks a
+            // smaller puff with every stride. Watched rather than
+            // simulated - one position sample per frame, a teleport
+            // filtered out by the band a real fall has to fall
+            // within, and two separate cooldowns so neither a slide
+            // across the floor nor a bouncy landing can machine-gun
+            // dust into existence.
+            if (GorillaTagger.Instance != null
+                && GorillaTagger.Instance.bodyCollider != null)
+            {
+                Vector3 body =
+                        GorillaTagger.Instance.bodyCollider.transform.position;
+                float dt = Time.time - flatMapLastBodyT;
+
+                if (flatMapLastBodyT > 0f && dt > 0.015f && dt < 0.35f)
+                {
+                    float drop = flatMapLastBodyPos.y - body.y;
+                    Vector3 step = (body - flatMapLastBodyPos) / dt;
+
+                    // Falling, a believable distance, from a
+                    // believable height - and not within the
+                    // cooldown of the last puff.
+                    if (drop > 1.6f && drop < 14f
+                        && flatMapLastBodyPos.y > 3.5f
+                        && flatMapLastBodyPos.y < 45f
+                        && body.y < 4f
+                        && Time.time > flatMapKickCool)
+                    {
+                        flatMapKickCool = Time.time + 1.5f;
+                        FlatMapLandingDust(
+                                new Vector3(body.x, 0.35f, body.z));
+                    }
+                    else if (body.y < 4f
+                             && Time.time > flatMapStepCool)
+                    {
+                        // Three metres a second is a walk in this
+                        // game's arm-swing locomotion; below that
+                        // you are standing still and there is
+                        // nothing to kick up.
+                        Vector3 stride =
+                                new Vector3(step.x, 0f, step.z);
+
+                        if (stride.sqrMagnitude > 9f)
+                        {
+                            flatMapStepCool = Time.time + 0.42f;
+                            FlatMapStepDust(
+                                    new Vector3(body.x, 0.3f, body.z));
+                        }
+                    }
+                }
+
+                flatMapLastBodyPos = body;
+                flatMapLastBodyT   = Time.time;
+            }
+
+            // ---- REGOLITH GLINTS: each spark fires on its own
+            // clock - a short, hard flash, then a long dark beat,
+            // with a rare double. Because they never sync, the
+            // floor always has one going off somewhere, and because
+            // each is only bright for a moment you can never quite
+            // catch the field as a whole. Boot ramps them in with
+            // the rest of the yard.
+            if (flatMapGlint != null && flatMapGlintMat != null)
+            {
+                float glintBoot = FlatMapBoot(1.0f, 2.6f);
+
+                for (int i = 0; i < flatMapGlint.Length; i++)
+                {
+                    GameObject g = flatMapGlint[i];
+                    Material   m = flatMapGlintMat[i];
+
+                    if (g == null || m == null)
+                        continue;
+
+                    // Two incommensurate rates: the flash keeps
+                    // moving through the field instead of sweeping
+                    // in a visible wave.
+                    float t = Time.time * (0.31f + (i % 7) * 0.037f)
+                              + (i < flatMapGlintPhase.Length
+                                     ? flatMapGlintPhase[i] : 0f);
+
+                    float saw = t - Mathf.Floor(t);
+                    float flash = Mathf.Pow(
+                            Mathf.Clamp01(1f - Mathf.Abs(saw - 0.5f) * 2f),
+                            6f);
+
+                    m.color = new Color(1f, 0.97f, 0.9f,
+                            Mathf.Clamp01(flash * 0.85f * glintBoot));
+                }
+            }
+
+            // ---- RIBBON WINDOWS: warm light behind the slit, each
+            // pane on its own clock. The south pane stutters - a
+            // fluorescent that has been failing since before anyone
+            // came - while the other two hold. Boot ramps them in
+            // with the lamps so the base lights up from inside too.
+            if (flatMapWinMat != null)
+            {
+                float winBoot = FlatMapBoot(0.4f, 1.8f);
+
+                for (int i = 0; i < flatMapWinMat.Length; i++)
+                {
+                    Material m = flatMapWinMat[i];
+
+                    if (m == null)
+                        continue;
+
+                    float breathe = 0.78f + 0.22f * Mathf.Sin(
+                            Time.time * 0.6f + i * 2.3f);
+
+                    // The failing pane: fast square-ish dropouts
+                    // clustered by a slow envelope, so it buzzes
+                    // for a beat then behaves for a while.
+                    if (i == 1)
+                    {
+                        float envelope = 0.5f + 0.5f * Mathf.Sin(
+                                Time.time * 0.23f);
+
+                        float buzz = Mathf.Sin(Time.time * 31f)
+                                     > Mathf.Lerp(-1f, 0.94f, envelope)
+                                ? 0.15f : 1f;
+
+                        breathe *= buzz;
+                    }
+
+                    m.color = new Color(1f, 0.86f, 0.6f,
+                            Mathf.Clamp01(0.34f * breathe * winBoot));
+                }
+            }
+
+            // ---- THE DOORWAY breathes: glow in the opening
+            // strongest, the apron pool under it, the spill on the
+            // slab weakest - three rates so the light reads as
+            // depth rather than as one decal at three opacities.
+            if (flatMapDoorMat != null)
+            {
+                float t = 0.86f + 0.14f * Mathf.Sin(Time.time * 0.9f);
+
+                flatMapDoorMat.color = new Color(1f, 0.82f, 0.55f,
+                        Mathf.Clamp01(0.42f * t * FlatMapBoot(0.3f, 1.6f)));
+            }
+
+            if (flatMapDoorPoolMat != null)
+            {
+                float t = 0.82f + 0.18f * Mathf.Sin(Time.time * 0.7f + 1.1f);
+
+                flatMapDoorPoolMat.color = new Color(1f, 0.8f, 0.52f,
+                        Mathf.Clamp01(0.30f * t * FlatMapBoot(0.5f, 1.8f)));
+            }
+
+            if (flatMapDoorSpillMat != null)
+            {
+                float t = 0.8f + 0.2f * Mathf.Sin(Time.time * 0.55f + 2.2f);
+
+                flatMapDoorSpillMat.color = new Color(1f, 0.78f, 0.5f,
+                        Mathf.Clamp01(0.20f * t * FlatMapBoot(0.7f, 2f)));
+            }
+
+            // ---- THE DISH tracks: one absolute yaw from Time.time
+            // (never accumulated, so it cannot drift), and the feed
+            // lamp blinks at the focus - a hard double flash, then
+            // dark, the way a dish that is actually receiving
+            // announces itself.
+            if (flatMapDish != null)
+                flatMapDish.localRotation =
+                        Quaternion.Euler(0f, Time.time * 7f, 0f);
+
+            if (flatMapDishLampMat != null)
+            {
+                float beat = Mathf.Repeat(Time.time * 0.55f, 1f);
+                float on   = beat < 0.06f || (beat > 0.14f && beat < 0.2f)
+                        ? 1f : 0.08f;
+
+                flatMapDishLampMat.color = new Color(1f, 0.25f, 0.18f,
+                        Mathf.Clamp01(on * FlatMapBoot(2.4f, 2f)));
+            }
+
+            // ---- GROUND HAZE slides on absolute homes: position is
+            // always home plus a slow sine, so an hour of drift is
+            // exactly as far from home as a minute of it.
+            if (flatMapDrift != null && flatMapDriftHome != null)
+            {
+                float driftBoot = FlatMapBoot(1.8f, 3f);
+
+                for (int i = 0; i < flatMapDrift.Length; i++)
+                {
+                    GameObject sheet = flatMapDrift[i];
+                    Material   m     = flatMapDriftMat != null
+                            && i < flatMapDriftMat.Length
+                            ? flatMapDriftMat[i] : null;
+
+                    if (sheet == null || m == null)
+                        continue;
+
+                    Vector3 home = i < flatMapDriftHome.Length
+                            ? flatMapDriftHome[i] : Vector3.zero;
+
+                    float a = Time.time * 0.035f + i * 1.7f;
+                    float b = Time.time * 0.027f + i * 2.9f;
+
+                    sheet.transform.localPosition = home + new Vector3(
+                            Mathf.Sin(a) * 46f, 0f,
+                            Mathf.Cos(b) * 38f);
+
+                    m.color = new Color(0.78f, 0.8f, 0.86f,
+                            Mathf.Clamp01(0.055f * driftBoot));
+                }
+            }
+
+            // ---- PARAPET CHASE: one bright band walking the twelve
+            // markers, brightest at the head of the band and dark
+            // behind it - the roof perimeter visibly patrolling.
+            if (flatMapEdgeMat != null)
+            {
+                float edgeBoot = FlatMapBoot(1.2f, 2.4f);
+
+                for (int i = 0; i < flatMapEdgeMat.Length; i++)
+                {
+                    Material m = flatMapEdgeMat[i];
+
+                    if (m == null)
+                        continue;
+
+                    // Head of the band, smoothed both ways so the
+                    // light arrives and leaves instead of cutting.
+                    float phase = Mathf.Repeat(
+                            Time.time * 0.16f - (float)i / 12f, 1f);
+
+                    float head = Mathf.Clamp01(1f - Mathf.Abs(phase - 0.12f)
+                            / 0.22f);
+
+                    float glow = Mathf.Clamp01(
+                            0.10f + 0.75f * head * head);
+
+                    m.color = new Color(1f, 0.68f, 0.22f,
+                            Mathf.Clamp01(glow * edgeBoot));
+                }
+            }
+
+            // ---- DRAMA: the sky and the floor grid, on the same
+            // frame as everything else above.
+
+            // The dome creeps. Rotated about the map's own centre
+            // (which is where it was placed), so it turns in place
+            // instead of walking a circle. The planets are separate
+            // objects and do NOT follow - which is correct: they are
+            // worlds, not part of our sky, and their staying put
+            // while the stars drift is exactly the parallax you get
+            // standing on a moon.
+            if (flatMapStarDome != null)
+                flatMapStarDome.transform.Rotate(0f,
+                        0.14f * Time.deltaTime, 0f, Space.World);
+
+            // The worlds turn. Fractionally - a planet that visibly
+            // races is a fairground ball - but enough over a minute
+            // that you notice the maria have moved. The tilt from
+            // the build is preserved by rotating in local Y only.
+            if (flatMapPlanetBody != null)
+            {
+                for (int i = 0; i < flatMapPlanetBody.Count; i++)
+                {
+                    GameObject body = flatMapPlanetBody[i];
+
+                    if (body == null)
+                        continue;
+
+                    float speed = i < flatMapPlanetSpinSp.Count
+                            ? flatMapPlanetSpinSp[i] : 0.5f;
+
+                    body.transform.Rotate(0f, speed * Time.deltaTime, 0f,
+                            Space.Self);
+                }
+            }
+
+            // The flare: ghosts strung along the eye-to-sun axis,
+            // alpha driven by how squarely you are looking AT the
+            // sun. Fully behind you, fully dark - the flare is a
+            // function of where you stand, not a sticker.
+            if (flatMapFlare != null && flatMapFlareMat != null
+                && flatMap != null)
+            {
+                Vector3 flareEye = Bfg10kEyeApprox();
+                Vector3 sunWorld = flatMap.transform.TransformPoint(
+                        FlatMapSunLocal);
+                Vector3 toSun = sunWorld - flareEye;
+
+                // How much of a look is it: 1 straight at it,
+                // 0 when it is square behind you.
+                Vector3 look = Camera.main != null
+                        ? Camera.main.transform.forward
+                        : (flareEye - FlatMapCentre).normalized;
+                float facing = Mathf.Clamp01(Vector3.Dot(
+                        look.normalized, toSun.normalized));
+
+                // And only once the sun is actually up over the
+                // horizon from where you are standing, so the ghosts
+                // never hang in the dark below the ground line.
+                float horizon = Mathf.Clamp01(
+                        (sunWorld.y - (flareEye.y - 60f)) / 120f);
+
+                for (int i = 0; i < flatMapFlare.Count; i++)
+                {
+                    GameObject ghost = flatMapFlare[i];
+                    Material   m     = flatMapFlareMat[i];
+
+                    if (ghost == null || m == null)
+                        continue;
+
+                    Vector3 off = flatMapFlareOff[i];
+
+                    // Positive frac = the ghost sits past your head
+                    // on the far side; negative = between you and the
+                    // sun. Both are on the same straight line, which
+                    // is what makes it read as ONE lens and not as
+                    // five unrelated lights.
+                    Vector3 here = flareEye
+                            - toSun.normalized * off.x * 42f;
+
+                    ghost.transform.position = here;
+
+                    Vector3 toEye = flareEye - here;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        ghost.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    ghost.transform.localScale = Vector3.one * off.y;
+
+                    // Squared facing so it snaps on as you turn into
+                    // it rather than smearing across half the sky.
+                    float show = facing * facing;
+
+                    // Each ghost on its own faint pulse - a real
+                    // flare flickers as dust moves on the element.
+                    show *= 0.78f + 0.22f * Mathf.Sin(
+                            Time.time * 2.3f + i * 1.7f);
+
+                    Color c = i < flatMapFlareTint.Count
+                            ? flatMapFlareTint[i]
+                            : new Color(1f, 0.9f, 0.7f, 1f);
+
+                    c.a = Mathf.Clamp01(0.40f * show * horizon);
+                    m.color = c;
+                }
+            }
+
+            // Planet halos: full billboards, each breathing its own
+            // slow pulse - Mars on a long dusty rise and fall, Earth
+            // a touch quicker. The ring leads the glow so the limb
+            // brightens a beat BEFORE the scatter does, which is how
+            // an atmosphere catching light actually reads.
+            if (flatMapPlanetHalo != null && flatMapPlanetHaloMat != null)
+            {
+                Vector3 haloEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapPlanetHalo.Count; i++)
+                {
+                    GameObject halo = flatMapPlanetHalo[i];
+                    Material   m    = flatMapPlanetHaloMat[i];
+
+                    if (halo == null || m == null)
+                        continue;
+
+                    Vector3 toEye = haloEye - halo.transform.position;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        halo.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    bool limb = (i % 2) == 0;
+                    int  world = i / 2;
+
+                    float pace  = world == 0 ? 0.29f : 0.41f;
+                    float phase = Time.time * pace + world * 1.9f
+                                  + (limb ? 0f : -0.45f);
+
+                    float breathe = 0.5f + 0.5f * Mathf.Sin(phase);
+
+                    Color tint = i < flatMapPlanetHaloTint.Count
+                            ? flatMapPlanetHaloTint[i] : Color.white;
+
+                    // The base level was baked into the tint's alpha
+                    // when the ring was made - the moon's runs half
+                    // again as hot - so each ring breathes around its
+                    // own number rather than one shared constant.
+                    float baseA = tint.a > 0f ? tint.a
+                            : (limb ? 0.55f : 0.20f);
+
+                    tint.a = Mathf.Clamp01(baseA * (0.55f + 0.55f * breathe));
+                    m.color = tint;
+                }
+            }
+
+            // Aurora: each curtain yaws to face the eye (horizontal
+            // only - they hang, they do not tumble), breathes alpha
+            // on its own slow sine, and slides its texture upward so
+            // the light visibly rises through the curtain.
+            if (flatMapAurora != null && flatMapAuroraMat != null)
+            {
+                Vector3 auroraEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapAurora.Length; i++)
+                {
+                    GameObject sheet = flatMapAurora[i];
+                    Material   m     = flatMapAuroraMat[i];
+
+                    if (sheet == null || m == null)
+                        continue;
+
+                    Vector3 toEye = auroraEye - sheet.transform.position;
+                    toEye.y = 0f;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        sheet.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    float glow = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * (0.31f + i * 0.07f) + i * 2.2f);
+
+                    // Nebula colours now, not aurora green: with the
+                    // band painted violet/teal/blue, the curtains are
+                    // that band's MOVING half and have to be cut from
+                    // the same cloth or they read as a foreign object.
+                    Color tint = i == 0 ? new Color(0.74f, 0.46f, 1f, 1f)
+                               : i == 1 ? new Color(0.30f, 0.94f, 0.90f, 1f)
+                                        : new Color(0.42f, 0.60f, 1f, 1f);
+
+                    tint.a = Mathf.Clamp01(0.12f + 0.24f * glow);
+                    m.color = tint;
+
+                    // The rays climb - the one thing that separates
+                    // an aurora from a coloured rectangle.
+                    if (m.HasProperty("_BaseMap"))
+                        m.SetTextureOffset("_BaseMap",
+                                new Vector2(0f, -Time.time * (0.035f + i * 0.012f)));
+                }
+            }
+
+            // The nebula sheets: yaw-billboarded to the eye like the
+            // aurora, then breathing alpha AND size on three slow,
+            // incommensurate clocks - so the band overhead is never
+            // twice the same shape, and walking the slab makes the
+            // clouds slide against the stars behind them.
+            if (flatMapNebula != null && flatMapNebulaMat != null)
+            {
+                Vector3 nebEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapNebula.Length; i++)
+                {
+                    GameObject sheet = flatMapNebula[i];
+                    Material   m     = flatMapNebulaMat[i];
+
+                    if (sheet == null || m == null)
+                        continue;
+
+                    Vector3 toEye = nebEye - sheet.transform.position;
+                    toEye.y = 0f;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        sheet.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    float breath = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * (0.17f + i * 0.05f) + i * 2.1f);
+
+                    // Only the alpha moves - the colour is the cloud's
+                    // own and has no business changing.
+                    Color c = m.color;
+                    c.a = Mathf.Clamp01(0.10f + 0.14f * breath);
+                    m.color = c;
+
+                    sheet.transform.localScale = new Vector3(
+                            620f + 34f * breath,
+                            380f + 24f * breath, 1f);
+                }
+            }
+
+            // The horizon wash: yaw-billboarded like everything else
+            // that hangs, breathing on six clocks offset by index so
+            // the ring is never uniformly bright at the same moment.
+            if (flatMapHorizon != null && flatMapHorizonMat != null)
+            {
+                Vector3 horEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapHorizon.Length; i++)
+                {
+                    GameObject strip = flatMapHorizon[i];
+                    Material   m     = flatMapHorizonMat[i];
+
+                    if (strip == null || m == null)
+                        continue;
+
+                    Vector3 toEye = horEye - strip.transform.position;
+                    toEye.y = 0f;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        strip.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    float glow = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * (0.23f + i * 0.031f)
+                            + i * 1.7f);
+
+                    Color c = m.color;
+                    c.a = Mathf.Clamp01(0.055f + 0.075f * glow);
+                    m.color = c;
+                }
+            }
+
+            // The satellites: the pivot turns, the speck rides the
+            // circle it sweeps, and the speck re-yaws to the eye
+            // every frame so it never shows its edge. One goes round
+            // at five hundredths of a radian a second, the other at
+            // two thirds of that and the opposite way, so they cross
+            // without ever meeting.
+            if (flatMapSatPivot != null && flatMapSatellite != null)
+            {
+                Vector3 satEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapSatPivot.Length; i++)
+                {
+                    GameObject pivot = flatMapSatPivot[i];
+                    GameObject speck = flatMapSatellite[i];
+
+                    if (pivot == null || speck == null)
+                        continue;
+
+                    float rate = (i == 0 ? 1f : -0.68f) * 0.050f;
+
+                    pivot.transform.Rotate(0f, rate * Time.deltaTime,
+                            0f, Space.Self);
+
+                    Vector3 toEye = satEye - speck.transform.position;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        speck.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    Material m = flatMapSatMat != null
+                            && i < flatMapSatMat.Length
+                            ? flatMapSatMat[i] : null;
+
+                    if (m != null)
+                    {
+                        float blink = 0.5f + 0.5f * Mathf.Sin(
+                                Time.time * 2.3f + i * 3.1f);
+
+                        m.color = new Color(0.95f, 0.97f, 1f,
+                                Mathf.Clamp01(0.45f + 0.45f * blink));
+                    }
+                }
+            }
+
+            // The companion star beside the moon: a slow swell under
+            // a fast shimmer, which is the difference between a star
+            // and a lamp left on.
+            if (flatMapCompanionMat != null)
+            {
+                float swell = 0.5f + 0.5f * Mathf.Sin(Time.time * 0.63f);
+                float shimmer = 0.5f + 0.5f * Mathf.Sin(
+                        Time.time * 5.7f + Mathf.Sin(Time.time * 1.9f));
+
+                flatMapCompanionMat.color = new Color(1f, 0.99f, 0.96f,
+                        Mathf.Clamp01(0.45f + 0.35f * swell
+                                      + 0.20f * shimmer));
+
+                if (flatMapCompanion != null)
+                    flatMapCompanion.transform.localScale =
+                            Vector3.one * (30f + 7f * swell);
+            }
+
+            // The moon's pool on the regolith swells on the same
+            // slow beat as the halo in the sky, so the light above
+            // and the light below never disagree about how bright
+            // the moon is.
+            if (flatMapMoonPoolMat != null)
+            {
+                float lift = 0.5f + 0.5f * Mathf.Sin(
+                        Time.time * 0.37f + 1.1f);
+
+                flatMapMoonPoolMat.color = new Color(0.56f, 0.67f, 0.95f,
+                        Mathf.Clamp01(0.045f + 0.05f * lift));
+            }
+
+            // Sun glare: yaw-billboarded to the eye (it hangs over
+            // the horizon, so a horizontal turn is all it needs),
+            // then a slow, wide pulse on the halo with the core left
+            // steady. A sun that flickers is a lamp; a sun whose
+            // halo breathes is a sun.
+            if (flatMapSunMat != null || flatMapSunHaloMat != null)
+            {
+                Vector3 sunEye = Bfg10kEyeApprox();
+
+                GameObject[] sunQuads = { flatMapSun, flatMapSunHalo };
+
+                for (int i = 0; i < sunQuads.Length; i++)
+                {
+                    GameObject sunQuad = sunQuads[i];
+
+                    if (sunQuad == null)
+                        continue;
+
+                    Vector3 toEye = sunEye - sunQuad.transform.position;
+                    toEye.y = 0f;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        sunQuad.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+                }
+            }
+
+            if (flatMapSunHaloMat != null)
+            {
+                float halo = 0.5f + 0.5f * Mathf.Sin(Time.time * 0.37f);
+
+                flatMapSunHaloMat.color = new Color(1f, 0.85f, 0.62f,
+                        Mathf.Clamp01(0.14f + 0.12f * halo));
+
+                if (flatMapSunHalo != null)
+                    flatMapSunHalo.transform.localScale =
+                            Vector3.one * (760f + 60f * halo);
+            }
+
+            // Conduits: the same boiled energy the beams run, scrolled
+            // outward along each run, with alpha riding the scroll so
+            // packets of light visibly travel pad-to-edge.
+            if (flatMapConduitMat != null)
+            {
+                for (int i = 0; i < flatMapConduitMat.Length; i++)
+                {
+                    Material m = flatMapConduitMat[i];
+
+                    if (m == null)
+                        continue;
+
+                    Bfg10kScroll(m, 0.55f);
+
+                    float pulse = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * 1.6f - i * 1.05f);
+
+                    m.color = new Color(0.35f, 1f, 0.5f,
+                            Mathf.Clamp01(0.30f + 0.35f * pulse));
+                }
+            }
+
+            // Survey rings: counter-turning on the pad, alpha swept by
+            // a slow sine so the light appears to go around with them.
+            if (flatMapSurvey != null && flatMapSurveyMat != null)
+            {
+                for (int i = 0; i < flatMapSurvey.Length; i++)
+                {
+                    GameObject ring = flatMapSurvey[i];
+                    Material   m    = flatMapSurveyMat[i];
+
+                    if (ring == null || m == null)
+                        continue;
+
+                    // Spin about the ring's own normal (its local Z,
+                    // which is world up after the build's LookRotation).
+                    // World Z would tumble it edge-on - a survey mark
+                    // standing up like a coin instead of turning on
+                    // the floor.
+                    ring.transform.Rotate(0f, 0f,
+                            (i == 0 ? 1f : -1f) * (5f + i * 3f) * Time.deltaTime,
+                            Space.Self);
+
+                    float sweep = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * 0.7f + i * 3.1f);
+
+                    m.color = i == 0
+                        ? new Color(0.4f, 1f, 0.55f, Mathf.Clamp01(0.30f + 0.28f * sweep))
+                        : new Color(0.45f, 0.85f, 1f, Mathf.Clamp01(0.18f + 0.22f * sweep));
+                }
+            }
+
+            // Hero stars: each on its own period and phase, all
+            // billboarded to the eye. Alpha only - a star that moves
+            // is a drone.
+            if (flatMapTwinkle != null && flatMapTwinkleMat != null
+                && flatMapTwinkleHome != null)
+            {
+                Vector3 twEye = Bfg10kEyeApprox();
+
+                for (int i = 0; i < flatMapTwinkle.Length; i++)
+                {
+                    GameObject star = flatMapTwinkle[i];
+                    Material   m    = flatMapTwinkleMat[i];
+
+                    if (star == null || m == null)
+                        continue;
+
+                    Vector3 here = flatMap.transform.TransformPoint(
+                            flatMapTwinkleHome[i]);
+                    star.transform.position = here;
+
+                    Vector3 toEye = twEye - here;
+
+                    if (toEye.sqrMagnitude > 0.0001f)
+                        star.transform.rotation =
+                                Quaternion.LookRotation(toEye.normalized);
+
+                    float tw = 0.5f + 0.5f * Mathf.Sin(
+                            Time.time * (1.1f + i * 0.37f) + i * 1.7f);
+
+                    m.color = new Color(0.9f, 0.95f, 1f,
+                            Mathf.Clamp01(0.15f + 0.75f * tw * tw));
+                }
+            }
+
+            // Dust devils: the pivot wanders a slow circle, and a
+            // swirl force turns the world-space dust already thrown
+            // so the column corkscrews behind its own base.
+            if (flatMapWhirl != null)
+            {
+                for (int i = 0; i < flatMapWhirl.Count; i++)
+                {
+                    GameObject pivot = flatMapWhirl[i];
+
+                    if (pivot == null)
+                        continue;
+
+                    Vector3 home = i < flatMapWhirlHome.Count
+                            ? flatMapWhirlHome[i] : Vector3.zero;
+                    float orbit = Time.time * (0.07f + i * 0.03f) + i * 3.1f;
+
+                    pivot.transform.localPosition = home + new Vector3(
+                            Mathf.Cos(orbit) * 34f, 0f,
+                            Mathf.Sin(orbit * 0.83f) * 26f);
+
+                    // The cone itself turns under the wandering base.
+                    // Simulation is world space, so dust ALREADY
+                    // thrown keeps its heading while the new spray
+                    // comes off at a new angle - the column visibly
+                    // corkscrews instead of translating as one lump.
+                    pivot.transform.Rotate(0f,
+                            (i == 0 ? 1f : -1f) * 46f * Time.deltaTime, 0f,
+                            Space.World);
+                }
+            }
+
+            // The fired-BFG flash: a beat of green kicked across the
+            // whole yard when the gun goes off. Only writes back to
+            // RenderSettings if this ticker was the one that changed
+            // it, so it never fights the map's own base light.
+            if (flatMapAmbientLit || Time.time < flatMapFlashUntil)
+            {
+                float left = flatMapFlashUntil - Time.time;
+                float hit  = Mathf.Clamp01(left / 0.55f);
+
+                if (hit <= 0f)
+                {
+                    RenderSettings.ambientLight = flatMapAmbientBase;
+                    flatMapAmbientLit = false;
+                }
+                else
+                {
+                    RenderSettings.ambientLight = Color.Lerp(
+                            flatMapAmbientBase,
+                            new Color(0.52f, 1f, 0.6f),
+                            hit * 0.8f);
+                    flatMapAmbientLit = true;
+                }
+            }
+
+            yield return null;
+        }
+
+        flatMapAmbTicking = false;
+        flatMapAmbStrobe    = null;
+        flatMapAmbStrobeMat = null;
+        flatMapAmbRing      = null;
+        flatMapAmbRingMat   = null;
+        flatMapAmbShaft     = null;
+        flatMapAmbShaftMat  = null;
+        flatMapAmbBeam      = null;
+        flatMapAmbBeamMat   = null;
+        flatMapAmbPool      = null;
+        flatMapAmbPoolMat   = null;
+        flatMapAmbPostLight = null;
+        flatMapAmbSpot      = null;
+        flatMapAmbHaze      = null;
+        flatMapAmbHazeMat   = null;
+        flatMapAmbHazeHome  = null;
+
+        flatMapRail           = null;
+        flatMapRailMat        = null;
+        flatMapSweep          = null;
+        flatMapSweepMat       = null;
+        flatMapBeacon         = null;
+        flatMapBeaconMat      = null;
+        flatMapBeaconPool     = null;
+        flatMapBeaconPoolMat  = null;
+        flatMapFloodArm       = null;
+        flatMapFloodMat       = null;
+        flatMapFloodPos       = null;
+        flatMapBootAt         = 0f;
+        flatMapLastBodyT      = 0f;
+        flatMapKickCool       = 0f;
+        flatMapStepCool       = 0f;
+        flatMapGlint          = null;
+        flatMapGlintMat       = null;
+        flatMapGlintPhase     = null;
+        flatMapSteamMat       = null;
+        flatMapWin            = null;
+        flatMapWinMat         = null;
+        flatMapDoor           = null;
+        flatMapDoorMat        = null;
+        flatMapDoorPool       = null;
+        flatMapDoorPoolMat    = null;
+        flatMapDoorSpill      = null;
+        flatMapDoorSpillMat   = null;
+        flatMapDish           = null;
+        flatMapDishLamp       = null;
+        flatMapDishLampMat    = null;
+        flatMapDrift          = null;
+        flatMapDriftMat       = null;
+        flatMapDriftHome      = null;
+        flatMapEdge           = null;
+        flatMapEdgeMat        = null;
+
+        // The masts' lit material is not FX-tracked either - free it
+        // on this exit path too, or a map torn down without going
+        // through RemoveFlatMap leaks one copy.
+        if (flatMapMastMat != null)
+            Object.Destroy(flatMapMastMat);
+
+        flatMapMastMat = null;
+
+        flatMapCompanion    = null;
+        flatMapCompanionMat = null;
+        flatMapNebula       = null;
+        flatMapNebulaMat    = null;
+        flatMapHorizon      = null;
+        flatMapHorizonMat   = null;
+        flatMapSatPivot     = null;
+        flatMapSatellite    = null;
+        flatMapSatMat       = null;
+        flatMapMoonPool     = null;
+        flatMapMoonPoolMat  = null;
+
+        // The doorway went with the root too - it was hung off it
+        // even though it stood in the room - so only the handles are
+        // left. Used or not, the next map starts with a fresh door.
+        flatMapPortal        = null;
+        flatMapPortalPart    = null;
+        flatMapPortalPartMat = null;
+        flatMapPortalPool    = null;
+        flatMapPortalPoolMat = null;
+        flatMapPortalWave    = null;
+        flatMapPortalWaveMat = null;
+        flatMapPortalSwirl   = null;
+        flatMapPortalInflow  = null;
+        flatMapPortalArcs    = null;
+        flatMapPortalVent    = null;
+        flatMapPortalUsed    = false;
+
+        flatMapAurora     = null;
+        flatMapAuroraMat  = null;
+        flatMapSun        = null;
+        flatMapSunMat     = null;
+        flatMapSunHalo    = null;
+        flatMapSunHaloMat = null;
+        flatMapConduit    = null;
+        flatMapConduitMat = null;
+        flatMapSurvey     = null;
+        flatMapSurveyMat  = null;
+        flatMapTwinkle    = null;
+        flatMapTwinkleMat = null;
+        flatMapAmbientLit = false;
+    }
+
+    // The plume a crater leaves: hot rock venting after the shot has
+    // gone. Embers first - warm motes that lift and hang, because
+    // there is no air on this rock to pull them back down - then a
+    // slow grey smoke that outlives them. One-shot emission on a long
+    // lifetime, so each crater smokes for about twenty seconds and
+    // then is only a scorch mark, which is all it should leave.
+    private static void FlatMapEmberPlume(Vector3 worldPoint, Vector3 normal)
+    {
+        if (flatMap == null)
+            return;
+
+        GameObject plume = new GameObject("RIFTIX_FlatMapPlume");
+        plume.transform.SetParent(flatMap.transform, false);
+        plume.transform.position = worldPoint + normal * 0.6f;
+
+        ParticleSystem embers = plume.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule main = embers.main;
+        main.loop            = false;
+        main.playOnAwake     = true;
+        main.duration        = 1f;
+        main.startLifetime   = new ParticleSystem.MinMaxCurve(9f, 19f);
+        main.startSpeed      = new ParticleSystem.MinMaxCurve(0.4f, 2.1f);
+        main.startSize       = new ParticleSystem.MinMaxCurve(0.14f, 0.6f);
+        main.startColor      = new Color(1f, 0.62f, 0.24f, 0.95f);
+        main.gravityModifier = -0.02f;   // hangs: no air, no fall
+        main.maxParticles    = 90;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+
+        ParticleSystem.EmissionModule emission = embers.emission;
+        emission.rateOverTime = 0f;
+        emission.SetBursts(new[] { new ParticleSystem.Burst(0f, 46) });
+
+        ParticleSystem.ShapeModule shape = embers.shape;
+        shape.shapeType = ParticleSystemShapeType.Cone;
+        shape.angle     = 34f;
+        shape.radius    = 1.2f;
+        shape.rotation  = Quaternion.FromToRotation(Vector3.up, normal).eulerAngles;
+
+        ParticleSystemRenderer emberRenderer = embers.GetComponent<ParticleSystemRenderer>();
+
+        if (emberRenderer != null)
+        {
+            Material emberMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.66f, 0.28f, 0.95f), true);
+
+            if (emberMat != null)
+            {
+                emberMat.mainTexture = Bfg10kGlowTexture();
+                SetFxMaterial(emberRenderer, emberMat);
+            }
+        }
+
+        // The smoke that outlives them: grey, slower, longer-lived,
+        // alpha blended rather than additive so it reads as VOLUME
+        // instead of more light. Same cone, same tilt, so both rise
+        // out of the bowl together.
+        GameObject smokeGo = new GameObject("RIFTIX_FlatMapSmoke");
+        smokeGo.transform.SetParent(plume.transform, false);
+        smokeGo.transform.localPosition = Vector3.zero;
+
+        ParticleSystem smoke = smokeGo.AddComponent<ParticleSystem>();
+
+        ParticleSystem.MainModule smokeMain = smoke.main;
+        smokeMain.loop            = false;
+        smokeMain.playOnAwake     = true;
+        smokeMain.duration        = 1f;
+        smokeMain.startLifetime   = new ParticleSystem.MinMaxCurve(11f, 22f);
+        smokeMain.startSpeed      = new ParticleSystem.MinMaxCurve(0.3f, 1.3f);
+        smokeMain.startSize       = new ParticleSystem.MinMaxCurve(1.4f, 4.2f);
+        smokeMain.startColor      = new Color(0.30f, 0.31f, 0.33f, 0.4f);
+        smokeMain.gravityModifier = -0.015f;
+        smokeMain.maxParticles    = 40;
+        smokeMain.simulationSpace = ParticleSystemSimulationSpace.World;
+
+        ParticleSystem.EmissionModule smokeEmission = smoke.emission;
+        smokeEmission.rateOverTime = 0f;
+        smokeEmission.SetBursts(new[] { new ParticleSystem.Burst(0.15f, 16) });
+
+        ParticleSystem.ShapeModule smokeShape = smoke.shape;
+        smokeShape.shapeType = ParticleSystemShapeType.Cone;
+        smokeShape.angle     = 30f;
+        smokeShape.radius    = 1.4f;
+        smokeShape.rotation  = Quaternion.FromToRotation(Vector3.up, normal).eulerAngles;
+
+        ParticleSystemRenderer smokeRenderer = smoke.GetComponent<ParticleSystemRenderer>();
+
+        if (smokeRenderer != null)
+        {
+            Material smokeMat = FinaleTransparentMaterial(
+                    new Color(0.30f, 0.31f, 0.33f, 0.4f), false);
+
+            if (smokeMat != null)
+                SetFxMaterial(smokeRenderer, smokeMat);
+        }
+
+        flatMapEmbers.Add(plume);
+
+        // Capped like the scorches: the oldest plume goes so a long
+        // fight cannot leave a hundred systems simmering on the slab.
+        while (flatMapEmbers.Count > 6)
+        {
+            GameObject oldest = flatMapEmbers[0];
+            flatMapEmbers.RemoveAt(0);
+
+            if (oldest != null)
+                Object.Destroy(oldest);
+        }
+    }
+
+    private static void BuildFlatMap()
+    {
+        try
+        {
+            GameObject root = new GameObject("RIFTIX_FlatMap");
+            root.transform.position = FlatMapCentre;
+
+            Material gridMat  = FlatMapSurface(FlatMapGridTexture(),
+                    new Color(0.44f, 0.47f, 0.53f));
+            Material rockMat  = FlatMapSurface(FlatMapRockTexture(), Color.white);
+            Material deckMat  = FlatMapSurface(FlatMapGridTexture(),
+                    new Color(0.74f, 0.75f, 0.77f));
+            Material wallMat  = FlatMapSurface(FlatMapGridTexture(),
+                    new Color(0.58f, 0.58f, 0.56f));
+            Material postMat  = FlatMapSurface(null, new Color(0.34f, 0.35f, 0.37f));
+            Material lampMat  = FlatMapSurface(null, new Color(0.15f, 1f, 0.4f));
+            Material hazMat   = FlatMapSurface(FlatMapHazardTexture(), Color.white);
+            Material crateMat = FlatMapSurface(FlatMapRockTexture(),
+                    new Color(0.55f, 0.44f, 0.30f));
+
+            // Dressing pass: paint for the landing pad and lines,
+            // amber beacons that pulse on their own coroutine.
+            Material paintMat = FlatMapSurface(null,
+                    new Color(0.86f, 0.88f, 0.92f));
+            Material beaconMat = FlatMapSurface(null,
+                    new Color(1f, 0.55f, 0.12f));
+
+            if (beaconMat != null && beaconMat.HasProperty("_EmissionColor"))
+            {
+                beaconMat.EnableKeyword("_EMISSION");
+                beaconMat.SetColor("_EmissionColor",
+                        new Color(1.6f, 0.75f, 0.14f));
+            }
+
+            // The crater chips wear the mountain's rock.
+            flatMapRockMat = rockMat;
+
+            // 60 tiles across 600 metres is the same 10 metre grid
+            // the old 40-over-400 slab had - the floor grew, the
+            // squares did not.
+            FlatMapTile(gridMat, 60f);
+            FlatMapTile(deckMat, 6f);
+            FlatMapTile(wallMat, 8f);
+            FlatMapTile(hazMat, 15f);
+
+            if (lampMat != null && lampMat.HasProperty("_EmissionColor"))
+            {
+                lampMat.EnableKeyword("_EMISSION");
+                lampMat.SetColor("_EmissionColor", new Color(0.2f, 1.4f, 0.5f));
+            }
+
+            // Floor: a MESH slab, not a cube - 6.25 metre cells so
+            // the beam has the vertices it needs to carve a crater.
+            // Fresh every build: a new map opens pristine, no old
+            // battle damage carried over.
+            if (flatMapGroundMesh != null)
+            {
+                Object.Destroy(flatMapGroundMesh);
+                flatMapGroundMesh = null;
+            }
+
+            flatMapGroundMesh = FlatMapGroundMesh();
+
+            GameObject ground = new GameObject("RIFTIX_FlatMapGround");
+            ground.transform.SetParent(root.transform, false);
+            ground.AddComponent<MeshFilter>().sharedMesh = flatMapGroundMesh;
+
+            Renderer groundRenderer = ground.AddComponent<MeshRenderer>();
+
+            if (groundRenderer != null)
+            {
+                SetFxMaterial(groundRenderer, gridMat);
+
+                // The floor RECEIVES shadows but never CASTS one.
+                // It is six hundred metres of flat ground lit by a
+                // sun eighteen degrees above the horizon - exactly
+                // the geometry that makes a shadow map stripe itself
+                // across its own surface - and a floor covered in
+                // shadow acne would be worse than a floor with no
+                // shadows at all. Everything standing ON it still
+                // casts: the mountain, the base, the crates, the
+                // posts, the gun.
+                groundRenderer.shadowCastingMode =
+                        UnityEngine.Rendering.ShadowCastingMode.Off;
+            }
+
+            ground.AddComponent<MeshCollider>().sharedMesh = flatMapGroundMesh;
+            flatMapGroundOrig = flatMapGroundMesh.vertices;
+
+            // The mountain, one corner - also carved by the beam.
+            if (flatMapMountainMesh != null)
+            {
+                Object.Destroy(flatMapMountainMesh);
+                flatMapMountainMesh = null;
+            }
+
+            BuildFlatMapMountain(root.transform, new Vector3(85f, 0f, -70f), rockMat);
+            flatMapMountainOrig = flatMapMountainMesh.vertices;
+
+            // The base: rooms, stairs, roof deck for the gun.
+            // Built at authored coordinates under a wrapper that
+            // scales the whole thing up as one piece AFTER every
+            // child is placed - see FlatMapBaseScale.
+            GameObject baseGo = new GameObject("RIFTIX_FlatMapBase");
+            baseGo.transform.SetParent(root.transform, false);
+
+            FlatMapBunker(baseGo.transform, deckMat, wallMat, postMat,
+                    lampMat, hazMat, crateMat);
+
+            // Painted walkway from the landing spot to the door.
+            // The end follows the doorway the SCALED base grew:
+            // east wall face -38 rides out to -22 at 1.5x.
+            Vector3 stripeA = new Vector3(0f, 0f, 0f);
+            Vector3 stripeB = new Vector3(
+                    FlatMapBaseCentre.x + FlatMapBaseScale * (-38f - FlatMapBaseCentre.x),
+                    0f, 65f);
+            Vector3 stripeD = stripeB - stripeA;
+
+            FlatMapCube(root.transform,
+                    new Vector3((stripeA.x + stripeB.x) * 0.5f, 0.06f,
+                                (stripeA.z + stripeB.z) * 0.5f),
+                    new Vector3(stripeD.magnitude, 0.12f, 4f), hazMat,
+                    Mathf.Atan2(-stripeD.z, stripeD.x) * Mathf.Rad2Deg);
+
+            // A rock field at the mountain's foot: three generated
+            // variants at random turns, so the cone sits in rubble
+            // instead of standing on a bare plane.
+            if (flatMapBoulderMeshes != null)
+            {
+                foreach (Mesh old in flatMapBoulderMeshes)
+                    if (old != null)
+                        Object.Destroy(old);
+            }
+
+            flatMapBoulderMeshes = FlatMapBoulderMeshes();
+
+            (float x, float z, float s, float yaw, int v)[] rocks =
+            {
+                (152f, -34f,  1.6f,  24f, 0),
+                (138f, -122f, 1.2f, 140f, 1),
+                (38f,  -138f, 1.9f,  71f, 2),
+                (18f,  -18f,  1.0f, 205f, 1),
+                (158f, -96f,  0.9f, 312f, 2),
+                (54f,  8f,    1.4f,  96f, 0),
+                (-4f,  -124f, 1.1f, 178f, 2),
+                (-24f, 122f,  1.5f,  55f, 1),
+                (-136f, 6f,   1.2f, 260f, 0),
+            };
+
+            foreach (var rock in rocks)
+            {
+                Mesh rmesh = flatMapBoulderMeshes[
+                        Mathf.Clamp(rock.v, 0, flatMapBoulderMeshes.Length - 1)];
+
+                if (rmesh == null)
+                    continue;
+
+                GameObject boulder = new GameObject("RIFTIX_FlatMapBoulder");
+                boulder.transform.SetParent(root.transform, false);
+                boulder.transform.localPosition = new Vector3(rock.x, 0f, rock.z);
+                boulder.transform.localRotation = Quaternion.Euler(0f, rock.yaw, 0f);
+                boulder.transform.localScale    = Vector3.one * rock.s;
+
+                boulder.AddComponent<MeshFilter>().sharedMesh = rmesh;
+
+                Renderer boulderRenderer = boulder.AddComponent<MeshRenderer>();
+
+                if (boulderRenderer != null)
+                    SetFxMaterial(boulderRenderer, rockMat);
+
+                boulder.AddComponent<MeshCollider>().sharedMesh = rmesh;
+            }
+
+            // Perimeter curb: the edge of the world you can see and
+            // stand against instead of a silent drop. Follows the
+            // ground out to its new 600 metre extent.
+            FlatMapCube(root.transform, new Vector3(-299.5f, 0.5f, 0f),
+                    new Vector3(1f, 1f, 600f), postMat);
+            FlatMapCube(root.transform, new Vector3(299.5f, 0.5f, 0f),
+                    new Vector3(1f, 1f, 600f), postMat);
+            FlatMapCube(root.transform, new Vector3(0f, 0.5f, -299.5f),
+                    new Vector3(600f, 1f, 1f), postMat);
+            FlatMapCube(root.transform, new Vector3(0f, 0.5f, 299.5f),
+                    new Vector3(600f, 1f, 1f), postMat);
+
+            // Corner beacons so the slab's extent reads at any range.
+            for (int i = 0; i < 4; i++)
+            {
+                float sx = (i & 1) == 0 ? -1f : 1f;
+                float sz = (i & 2) == 0 ? -1f : 1f;
+
+                Vector3 post = new Vector3(sx * 294f, 3f, sz * 294f);
+
+                FlatMapCube(root.transform, post, new Vector3(1.5f, 6f, 1.5f), postMat);
+                FlatMapCube(root.transform, post + Vector3.up * 3.4f,
+                        new Vector3(1.1f, 0.8f, 1.1f), lampMat);
+            }
+
+            // The dressing pass: pad markings, floodlights, the
+            // utility run, yard clutter, roof furniture, scree at
+            // the mountain's foot. This is what makes the yard
+            // read as a PLACE instead of a plane. Base-anchored
+            // pieces hang off the base wrapper so the scale
+            // takes them too.
+            FlatMapDress(root.transform, baseGo.transform, deckMat,
+                    wallMat, postMat, lampMat, hazMat, crateMat,
+                    paintMat, beaconMat, rockMat);
+
+            // Grow the base: children slide to wrapper-local
+            // (authored - centre), the wrapper takes the centre,
+            // then the scale lands - world pose identical until
+            // the last line, which is where every wall, stair,
+            // pipe and roof fixture grows by FlatMapBaseScale
+            // about the footprint centre. Lights keep their
+            // authored intensity but their reach must grow with
+            // the rooms they light.
+            foreach (Transform child in baseGo.transform)
+                child.localPosition -= FlatMapBaseCentre;
+
+            baseGo.transform.localPosition = FlatMapBaseCentre;
+            baseGo.transform.localScale    =
+                    Vector3.one * FlatMapBaseScale;
+
+            foreach (Light room in baseGo.GetComponentsInChildren<Light>())
+                room.range *= FlatMapBaseScale;
+
+            // ---- SPACE: the yard sits on the MOON, so the sky
+            // goes black and star-bright - a painted star cubemap
+            // for the backdrop, and the world light lifted to a
+            // bright grey so the place reads as moonlight at noon,
+            // not a night map. The planets are GEOMETRY, not sky
+            // painting: rust-red Mars hanging low ahead-left over
+            // the mountain, blue Earth higher off the east horizon,
+            // both children of the root so they die with the map.
+            if (!flatMapSkySaved)
+            {
+                flatMapSavedSkybox    = RenderSettings.skybox;
+                flatMapSavedAmbientMode = RenderSettings.ambientMode;
+                flatMapSavedAmbient   = RenderSettings.ambientLight;
+                flatMapSkySaved       = true;
+            }
+
+            if (flatMapStarMat == null)
+                flatMapStarMat = FlatMapStarMaterial();
+
+            if (flatMapStarSkybox == null)
+                flatMapStarSkybox = FlatMapStarSkybox();
+
+            GameObject starGo = new GameObject("RIFTIX_FlatMapStars");
+            starGo.transform.SetParent(root.transform, false);
+            starGo.transform.position = FlatMapCentre;
+
+            MeshFilter starFilter = starGo.AddComponent<MeshFilter>();
+            MeshRenderer starRender = starGo.AddComponent<MeshRenderer>();
+
+            starFilter.sharedMesh     = FlatMapSphereMesh(true);
+            starRender.sharedMaterial = flatMapStarMat;
+            starRender.shadowCastingMode =
+                    UnityEngine.Rendering.ShadowCastingMode.Off;
+            starRender.receiveShadows = false;
+            // Seven hundred sixty metres: outside the two worlds at
+            // six hundred and the three hundred metre edge of the
+            // slab, inside the twelve hundred the far clip is held
+            // to - the sky wraps everything, the clip plane never
+            // shaves its edge off, and nothing beyond it has to be
+            // drawn (see flatMapFarClipWant for why that matters).
+            starGo.transform.localScale = Vector3.one * 760f;
+            flatMapStarDome = starGo;
+
+            // The skybox wants a shader with a Skybox pass - the
+            // Panoramic wrap of the same star texture - and the
+            // sphere behind it holds the sky up in whatever camera
+            // mode the room runs. Either way the world light lifts
+            // to bright grey: moonlight, not midnight.
+            if (flatMapStarSkybox != null)
+                RenderSettings.skybox = flatMapStarSkybox;
+
+            // Moonlight, but NOT a flat grey flood: a low key of cool
+            // ambient (Earthshine, mostly) so shadows have something
+            // to sit in, and then the Directional Light below does
+            // the actual lighting. This is the single biggest change
+            // to how the yard reads - with 0.56 grey ambient every
+            // face of every object was equally bright, which is
+            // precisely what makes CG look like CG.
+            RenderSettings.ambientMode  = UnityEngine.Rendering.AmbientMode.Flat;
+            RenderSettings.ambientLight = new Color(0.30f, 0.32f, 0.39f);
+
+            // Captured FROM what we just set, not written twice: the
+            // flash ticker restores to this value half a second after
+            // every shot, and two independent copies of the same
+            // colour is two chances to drift apart and leave the yard
+            // permanently one shade off.
+            flatMapAmbientBase = RenderSettings.ambientLight;
+
+            // Both worlds pushed OUT to six hundred metres so
+            // they hang as sky, not scenery: an eighty-five metre
+            // Mars sixteen degrees across (twice the moon's full
+            // disc) cresting the ridge ahead-left, a sixty metre
+            // Earth eleven degrees off the east horizon - and
+            // still a hundred metres of sky between their lines,
+            // so the two never eclipse each other from the yard.
+            FlatMapPlanet(root.transform,
+                    new Vector3(FlatMapCentre.x - 160f, 240f,
+                                FlatMapCentre.z - 530f),
+                    85f, FlatMapMarsMaterial(), 16f);
+            FlatMapPlanet(root.transform,
+                    new Vector3(FlatMapCentre.x + 505f, 322f,
+                                FlatMapCentre.z + 32f),
+                    60f, FlatMapEarthMaterial(), -24f);
+
+            // The HERO: a big cratered moon cresting the mountain's
+            // right shoulder - seventeen degrees across, its bottom
+            // limb just kissing the ridge, wrapped in a white halo.
+            // Same builder as the other two worlds, so the beam can
+            // crater it too, but on its own clock.
+            FlatMapPlanet(root.transform,
+                    FlatMapCentre + FlatMapMoonLocal,
+                    92f, FlatMapMoonMaterial(), 6f);
+
+            // ...and the builder's speeds are for worlds that are
+            // meant to be seen turning. A moon that races is a
+            // fairground prop, so this one creeps at about a quarter
+            // of a degree a second - the maria migrate over minutes.
+            if (flatMapPlanetSpinSp.Count > 0)
+                flatMapPlanetSpinSp[flatMapPlanetSpinSp.Count - 1] =
+                        0.0045f;
+
+            // The companion star: the small bright point the
+            // reference sky hangs beside the moon. Pure additive
+            // glow, breathing on its own clock in the ticker.
+            Material compMat = FinaleTransparentMaterial(
+                    new Color(1f, 0.99f, 0.96f, 0.85f), true);
+
+            flatMapCompanion = FlatMapDramaQuad(root.transform,
+                    "RIFTIX_FlatMapCompanion",
+                    FlatMapMoonLocal + new Vector3(-96f, 58f, -52f),
+                    34f, compMat, Bfg10kGlowTexture());
+
+            // The quad builder frees the material itself when it
+            // fails, so only a survivor keeps a handle here.
+            flatMapCompanionMat =
+                    flatMapCompanion != null ? compMat : null;
+
+            // The moon's half of the light: a wide cold sheet lying
+            // on the regolith out past the middle of the slab,
+            // breathing on the same clock as the halo above it.
+            // Painted, not lit - the real light budget belongs to
+            // the four post lamps and the searchlight.
+            Material poolMat = FinaleTransparentMaterial(
+                    new Color(0.56f, 0.67f, 0.95f, 0.07f), true);
+
+            GameObject moonPool = FlatMapDramaQuad(root.transform,
+                    "RIFTIX_FlatMapMoonPool",
+                    new Vector3(142f, 0.6f, -205f), 210f,
+                    poolMat, Bfg10kGlowTexture());
+
+            if (moonPool != null)
+            {
+                // Flat on the deck: the quad faces -Z by default, so
+                // a quarter turn about X stands its face up at the
+                // sky (and FinaleTransparentMaterial culls nothing,
+                // which is why this cannot end up invisible).
+                moonPool.transform.rotation =
+                        Quaternion.Euler(90f, 0f, 0f);
+
+                flatMapMoonPool    = moonPool;
+                flatMapMoonPoolMat = poolMat;
+            }
+            else
+            {
+                flatMapMoonPool    = null;
+                flatMapMoonPoolMat = null;
+            }
+
+            // flatMap is claimed FIRST: if a later pass throws,
+            // the catch below still has the root to destroy instead
+            // of leaving a half-built map orphaned in the void.
+            flatMap = root;
+
+            // The ambience goes up last so it hangs off a root the
+            // catch below already owns - if this throws, the map it
+            // would have dressed is destroyed rather than half-lit.
+            FlatMapAmbience(root.transform);
+
+            // Post LAST: it is the one piece that touches state OUTSIDE
+            // the map (the camera's own flag), so it only goes up once
+            // everything that could throw has already succeeded. The
+            // catch below would otherwise have to tear down a bloom
+            // volume for a map that never finished existing.
+            FlatMapPostUp();
+
+            // The view distance guard runs for as long as the map
+            // stands - see FlatMapFarClipHold: without it the dome
+            // and both worlds sit beyond the game's 500 m clip and
+            // simply never draw.
+            if (!farClipHolding)
+            {
+                farClipHolding = true;
+                CoroutineManager.Instance.StartCoroutine(FlatMapFarClipHold());
+            }
+        }
+        catch (System.Exception)
+        {
+            if (flatMap != null)
+                Object.Destroy(flatMap);
+
+            flatMap = null;
+
+            // The post pass is the last thing up, so it is the first
+            // thing down on a failed build - and it is a no-op when
+            // that pass never ran.
+            FlatMapPostDown();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Moon sky: the star backdrop - a near-black deep blue with a
+    // scatter of white-to-blue pinpricks hashed from the direction
+    // each pixel looks (no image file, no symmetry) - plus the two
+    // planets that hang over the yard. Mars is a rust sphere with
+    // darker maria and a pale polar smear; Earth is blue-green
+    // with cloud swirls and ice caps; both are unlit so they glow
+    // against the black regardless of the room's light. One
+    // texture feeds two materials: a Skybox/Panoramic wrapper for
+    // RenderSettings (a plain unlit shader has no Skybox pass and
+    // would draw nothing as a backdrop) and an unlit one for the
+    // physical star sphere that holds the sky up in any camera
+    // mode.
+    // ------------------------------------------------------------------
+    private static Material FlatMapUnlit(Texture2D tex)
+    {
+        Shader shader = Shader.Find("Universal Render Pipeline/Unlit")
+                        ?? Shader.Find("Unlit/Texture")
+                        ?? Shader.Find("Sprites/Default");
+
+        Material mat = new Material(shader);
+
+        mat.mainTexture = tex;
+        mat.SetInt("_Cull", 0);
+
+        return mat;
+    }
+
+    private static Material FlatMapStarMaterial()
+    {
+        return FlatMapUnlit(FlatMapStarTexture());
+    }
+
+    private static Material FlatMapStarSkybox()
+    {
+        Shader sky = Shader.Find("Skybox/Panoramic");
+
+        if (sky == null)
+            return null;
+
+        Material mat = new Material(sky);
+
+        mat.mainTexture = FlatMapStarTexture();
+
+        // The dome's UV puts v = 0 at the zenith; a panoramic skybox
+        // reads the same image with v = 0 at the nadir. Flipping V
+        // (offset 1 so it stays inside the texture) lines the two up,
+        // so the band hangs at the same elevation whichever of them
+        // you happen to be seeing. The dome covers the whole sky
+        // while the map is open, so this is belt and braces - but a
+        // shader that ignores the transform costs nothing either.
+        mat.mainTextureScale  = new Vector2(1f, -1f);
+        mat.mainTextureOffset = new Vector2(0f, 1f);
+
+        return mat;
+    }
+
+    // A UV sphere with a light hash-jitter on every vertex: the
+    // silhouette is very slightly lumpy (a moon, a planet - never
+    // a CAD ball) while staying round enough to read as a world.
+    // inside: true keeps the triangles facing INWARD - the star
+    // dome's own case, since the camera stands inside that sphere
+    // and an outward shell would cull every face it shows. The
+    // planets take the default (outward): a world you can SHOOT
+    // has to present its FRONT to the shot, because a back-facing
+    // planet raycasts on its FAR side - the beam would fly through
+    // the visible surface and the crater would land behind the
+    // face the player aimed at.
+    private static Mesh FlatMapSphereMesh(bool inside = false)
+    {
+        Mesh mesh = new Mesh();
+
+        const int lon = 32;
+        const int lat = 16;
+
+        Vector3[] verts = new Vector3[(lon + 1) * (lat + 1)];
+        Vector2[] uv   = new Vector2[verts.Length];
+        int[] tris     = new int[lon * lat * 6];
+
+        System.Random rng = new System.Random(4242);
+
+        for (int y = 0; y <= lat; y++)
+        {
+            float v = y / (float)lat;
+            float phi = v * Mathf.PI;
+
+            for (int x = 0; x <= lon; x++)
+            {
+                float u = x / (float)lon;
+                float theta = u * Mathf.PI * 2f;
+
+                Vector3 dir = new Vector3(
+                        Mathf.Sin(phi) * Mathf.Cos(theta),
+                        Mathf.Cos(phi),
+                        Mathf.Sin(phi) * Mathf.Sin(theta));
+
+                // +-1.2% radius jitter: enough to break the
+                // perfect circle, not enough to look damaged.
+                float jitter = 1f + (rng.Next(2001) - 1000) / 100000f;
+
+                int i = y * (lon + 1) + x;
+
+                verts[i] = dir * jitter;
+                uv[i]    = new Vector2(u, v);
+            }
+        }
+
+        int t = 0;
+
+        for (int y = 0; y < lat; y++)
+        {
+            for (int x = 0; x < lon; x++)
+            {
+                int a = y * (lon + 1) + x;
+                int b = a + lon + 1;
+
+                if (inside)
+                {
+                    tris[t++] = a;
+                    tris[t++] = b;
+                    tris[t++] = a + 1;
+                    tris[t++] = a + 1;
+                    tris[t++] = b;
+                    tris[t++] = b + 1;
+                }
+                else
+                {
+                    tris[t++] = a;
+                    tris[t++] = a + 1;
+                    tris[t++] = b;
+                    tris[t++] = a + 1;
+                    tris[t++] = b + 1;
+                    tris[t++] = b;
+                }
+            }
+        }
+
+        mesh.vertices = verts;
+        mesh.uv       = uv;
+        mesh.triangles = tris;
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+
+        return mesh;
+    }
+
+    // WHERE THE BAND IS. The milky way in this sky is a stripe whose
+    // elevation undulates with longitude, and everything that paints
+    // or seeds it - the cloud, the dust lane, the star scatter, the
+    // clusters - asks these two functions so they can never disagree
+    // about where the band is.
+    //
+    // The coordinate is the STAR DOME's own UV, where v = 0 is the
+    // zenith and v = 1 the nadir (its poles are built that way), so
+    // mid 0.30 is thirty-six degrees of elevation up and the +-0.17
+    // shoulders carry the stripe from under the horizon to near the
+    // zenith depending on longitude - a band that rakes across the
+    // sky instead of lying flat on it.
+    // The skybox material flips itself to match - see
+    // FlatMapStarSkybox - because a panoramic skybox reads the same
+    // texture upside down.
+    private static float FlatMapBandMid(float u)
+    {
+        return 0.30f + 0.15f * Mathf.Sin(u * Mathf.PI * 2f + 0.7f);
+    }
+
+    private static float FlatMapBandAt(float u, float v)
+    {
+        float band = Mathf.Clamp01(
+                (0.17f - Mathf.Abs(v - FlatMapBandMid(u))) / 0.17f);
+
+        return band * band;
+    }
+
+    private static Texture2D FlatMapStarTexture()
+    {
+        // Cached: four noise samples a pixel is a real bake, and the
+        // dome material and the skybox wrapper both want this.
+        if (flatMapStarTex != null)
+            return flatMapStarTex;
+
+        const int size = 1024;
+
+        Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32,
+                false);
+        Color[] px = new Color[size * size];
+
+        // Deep space: not pure black - a breath of blue so the
+        // stars have something to sit in.
+        Color void0 = new Color(0.010f, 0.012f, 0.030f);
+        Color void1 = new Color(0.030f, 0.038f, 0.085f);
+
+        // The band's palette, straight off the reference sky: violet
+        // cloud, teal cloud, deep blue, and a milky white-blue where
+        // the band is at its thickest. This is what turns a black
+        // star field into a sky with WEATHER in it.
+        Color nebViolet = new Color(0.36f, 0.17f, 0.66f);
+        Color nebTeal   = new Color(0.09f, 0.52f, 0.56f);
+        Color nebBlue   = new Color(0.13f, 0.26f, 0.74f);
+        Color milky     = new Color(0.80f, 0.86f, 1f);
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)size;
+                float v = y / (float)size;
+
+                // Seamless around the wrap: the band and every noise
+                // sample are driven off a point ON THE UNIT CIRCLE at
+                // this longitude, so u=0 and u=1 are the same piece of
+                // sky and the skybox shows no vertical seam.
+                float cx = Mathf.Cos(u * Mathf.PI * 2f);
+                float cy = Mathf.Sin(u * Mathf.PI * 2f);
+
+                // The band: soft-shouldered, undulating, and shared
+                // with every other pass that cares where it is, so
+                // the cloud and the stars can never drift apart.
+                float band = FlatMapBandAt(u, v);
+
+                // Cloud at two scales, and a dark dust lane that only
+                // bites INSIDE the band - the lane is what makes a
+                // painted band read as cloud rather than a gradient.
+                float n1 = Mathf.PerlinNoise(cx * 2.2f + 4.7f,
+                        cy * 2.2f + v * 3.1f + 2.3f);
+                float n2 = Mathf.PerlinNoise(cx * 6.5f + 19.3f,
+                        cy * 6.5f + v * 7.6f + 11.7f);
+                float lane = Mathf.PerlinNoise(cx * 3.6f + 61.3f,
+                        cy * 3.6f + v * 4.4f + 7.9f);
+
+                float cloud = Mathf.Clamp01(n1 * 0.68f + n2 * 0.36f);
+                float glow  = band * (0.22f + 0.95f * cloud);
+
+                // Hue drifts blue -> violet -> teal across the cloud,
+                // with the milky core only where the band is thick
+                // AND the cloud is bright.
+                Color neb = Color.Lerp(nebBlue, nebViolet, n1);
+                neb = Color.Lerp(neb, nebTeal,
+                        Mathf.Clamp01((n2 - 0.46f) * 1.9f));
+
+                float core = Mathf.Clamp01((band - 0.5f) * 2.1f)
+                        * Mathf.Clamp01(cloud * 1.5f - 0.5f);
+                neb = Color.Lerp(neb, milky, core * 0.85f);
+
+                Color c = Color.Lerp(void0, void1,
+                        Mathf.Clamp01(0.35f * band + 0.55f * n1));
+                c += neb * glow;
+
+                // The lane carves the cloud down, never to black -
+                // dust in front of a lit nebula, not a hole.
+                float dark = Mathf.Clamp01(lane * band * 0.8f);
+                c = Color.Lerp(c, c * 0.22f, dark);
+
+                px[y * size + x] = c;
+            }
+        }
+
+        // Stars: three frequencies of scatter - a dense dust of
+        // faint points, medium sparkles, a few hot ones - each
+        // placed by hashed direction, brightness and hue varied.
+        // The same star dropped INSIDE the band reads brighter than
+        // one dropped in the void, so the sprinkle follows the cloud.
+        System.Random rng = new System.Random(90210);
+
+        for (int i = 0; i < 4400; i++)
+        {
+            int sx = rng.Next(size);
+            int sy = rng.Next(size);
+
+            int roll  = rng.Next(100);
+            float mag = roll < 78 ? 0.35f + rng.Next(20) / 100f
+                      : roll < 95 ? 0.6f  + rng.Next(35) / 100f
+                                  : 0.95f + rng.Next(30) / 100f;
+
+            // Stars crowd into the band.
+            float sband = FlatMapBandAt(sx / (float)size,
+                    sy / (float)size);
+            mag = Mathf.Clamp01(mag * (1f + 0.6f * sband));
+
+            // A few cold blue stars and warm amber ones - never
+            // a uniform white scatter.
+            int tint = rng.Next(100);
+            Color star = tint < 14 ? new Color(0.65f, 0.75f, 1f)
+                       : tint < 26 ? new Color(1f, 0.85f, 0.62f)
+                                   : Color.white;
+
+            star *= mag;
+
+            px[sy * size + sx] = star;
+
+            // Halo one pixel on the hot ones only.
+            if (mag > 0.9f)
+            {
+                if (sx + 1 < size)
+                    px[sy * size + sx + 1] =
+                            Color.Lerp(px[sy * size + sx], void0, 0.55f);
+
+                if (sy + 1 < size)
+                    px[(sy + 1) * size + sx] =
+                            Color.Lerp(px[sy * size + sx], void0, 0.55f);
+            }
+        }
+
+        // Clusters: thirty knots of a dozen stars each, strung along
+        // the band's own centre line, so the dense patches follow the
+        // cloud instead of landing at random. This is the detail that
+        // makes the sky read as photographed rather than sprinkled.
+        for (int c = 0; c < 30; c++)
+        {
+            float u0 = rng.Next(size) / (float)size;
+            float v0 = FlatMapBandMid(u0)
+                    + (rng.Next(2001) / 1000f - 1f) * 0.16f;
+
+            int kx = Mathf.RoundToInt(u0 * size);
+            int ky = Mathf.RoundToInt(v0 * size);
+
+            for (int k = 0; k < 14; k++)
+            {
+                int sx = (kx + rng.Next(25) - 12 + size) % size;
+                int sy = Mathf.Clamp(ky + rng.Next(25) - 12,
+                        0, size - 1);
+
+                float mag = 0.4f + rng.Next(60) / 100f;
+
+                int tint = rng.Next(100);
+                Color star = tint < 20 ? new Color(0.66f, 0.76f, 1f)
+                           : tint < 34 ? new Color(1f, 0.86f, 0.64f)
+                                       : Color.white;
+
+                px[sy * size + sx] = star * mag;
+            }
+        }
+
+        tex.SetPixels(px);
+        tex.Apply(false, false);
+
+        flatMapStarTex = tex;
+
+        return flatMapStarTex;
+    }
+
+    // A planet on a stick that is not a stick: an unlit sphere
+    // with a painted, turbulence-warped surface, hung far enough
+    // out that it reads as a world in the sky instead of a ball
+    // in the yard. spin tilts the texture band so no two planets
+    // present the same face.
+    private static void FlatMapPlanet(Transform parent, Vector3 at,
+            float radius, Material mat, float spin)
+    {
+        // Remembered for the drama pass: the atmosphere halo has to
+        // sit exactly on the world it is dressing, and the caller
+        // only knows those numbers at the moment it makes them.
+        // Kept LOCAL - the halo is built as a child of the same
+        // root, and the worlds were handed over in world space.
+        flatMapPlanetPos.Add(at - parent.position);
+        flatMapPlanetRadius.Add(radius);
+
+        GameObject go = new GameObject("RIFTIX_FlatMapPlanet");
+
+        flatMapPlanetBody.Add(go);
+        flatMapPlanetSpinSp.Add(spin >= 0f ? 0.55f : -0.8f);
+        go.transform.SetParent(parent, false);
+        go.transform.position = at;
+
+        MeshFilter filter = go.AddComponent<MeshFilter>();
+        MeshRenderer render = go.AddComponent<MeshRenderer>();
+
+        filter.sharedMesh     = FlatMapSphereMesh();
+        render.sharedMaterial = mat;
+        render.shadowCastingMode =
+                UnityEngine.Rendering.ShadowCastingMode.Off;
+        render.receiveShadows = false;
+
+        // Scale and tilt FIRST: the collider below cooks from the
+        // transform as it stands at assignment, so adding it
+        // before the scale would bake a one-metre sphere at the
+        // planet's centre - the beam would fly through the world
+        // it was aimed at.
+        go.transform.localScale   = Vector3.one * (radius * 2f);
+        go.transform.localRotation = Quaternion.Euler(spin, spin * 0.6f, 0f);
+
+        // Hittable: the BFG's shot raycast meets colliders, and a
+        // world without one is a world the beam flies straight
+        // through. A MeshCollider cooked from the SAME jittered
+        // mesh (not a smooth sphere primitive) means the shot
+        // lands exactly on the skin the eye sees - and when a
+        // crater deforms that mesh later, the collider is re-fed
+        // from it so the next shot meets the bowl, not the old
+        // sphere floating in front of the hole.
+        MeshCollider hitbox = go.AddComponent<MeshCollider>();
+        hitbox.sharedMesh   = filter.sharedMesh;
+    }
+
+    private static Material FlatMapMoonMaterial()
+    {
+        return FlatMapUnlit(FlatMapMoonTexture());
+    }
+
+    // The hero moon's face: a warm grey plaster of low-frequency
+    // maria, then ninety craters stamped across it - each a sunken
+    // floor with a rim lit on the side the light comes from, so the
+    // disc reads as a BALL even though the material is unlit and
+    // every shadow in it is painted. Baked once, cached forever.
+    private static Texture2D FlatMapMoonTexture()
+    {
+        if (flatMapMoonTex != null)
+            return flatMapMoonTex;
+
+        const int size = 512;
+
+        Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32,
+                false);
+        Color[] px = new Color[size * size];
+
+        // Warm grey, not blue-grey: this moon hangs over brown rock
+        // and carries its dust.
+        Color high = new Color(0.74f, 0.72f, 0.68f);
+        Color low  = new Color(0.34f, 0.33f, 0.32f);
+        Color mare = new Color(0.46f, 0.45f, 0.44f);
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)size;
+                float v = y / (float)size;
+
+                float grain = Mathf.PerlinNoise(u * 34f, v * 34f);
+                float patch = Mathf.PerlinNoise(u * 3.6f + 11f, v * 3.6f);
+
+                Color c = Color.Lerp(low, high, 0.35f + 0.65f * grain);
+                c = Color.Lerp(c, mare,
+                        Mathf.Clamp01((patch - 0.5f) * 2.4f) * 0.75f);
+
+                px[y * size + x] = c;
+            }
+        }
+
+        // Craters stamped AFTER the base, so every rim cuts across
+        // the maria the way a real one does. The light comes from the
+        // upper left in texture space: the rim facing it goes bright
+        // and the far rim falls into its own shadow, which is the
+        // whole trick that makes a flat circle read as a bowl.
+        System.Random rng = new System.Random(77123);
+        Vector2 ldir = new Vector2(-0.55f, 0.83f).normalized;
+
+        for (int i = 0; i < 90; i++)
+        {
+            int cx = rng.Next(size);
+            int cy = rng.Next(size);
+            float r = 5f + (float)(rng.NextDouble() * rng.NextDouble())
+                    * 46f;
+
+            int x0 = Mathf.FloorToInt(cx - r - 2f);
+            int x1 = Mathf.CeilToInt(cx + r + 2f);
+            int y0 = Mathf.FloorToInt(cy - r - 2f);
+            int y1 = Mathf.CeilToInt(cy + r + 2f);
+
+            for (int y = y0; y <= y1; y++)
+            {
+                int yy = ((y % size) + size) % size;
+
+                for (int x = x0; x <= x1; x++)
+                {
+                    int xx = ((x % size) + size) % size;
+
+                    float ox = x - cx;
+                    float oy = y - cy;
+                    float t  = Mathf.Sqrt(ox * ox + oy * oy) / r;
+
+                    if (t >= 1f)
+                        continue;
+
+                    // 0 across the floor, 1 at the rim - and the whole
+                    // effect fades out over the last few pixels, so
+                    // the crater has no aliased ring around it.
+                    float inner = Mathf.Clamp01((t - 0.15f) / 0.85f);
+                    float fade  = Mathf.Clamp01((1f - t) * 5f);
+                    float slope = (ox * ldir.x + oy * ldir.y) / r;
+
+                    Color ground = px[yy * size + xx];
+                    float floor  = Mathf.Lerp(0.42f, 1f, inner);
+                    float lit    = 1f + 0.5f * slope * inner;
+
+                    px[yy * size + xx] = Color.Lerp(
+                            ground, ground * floor * lit, fade);
+                }
+            }
+        }
+
+        tex.SetPixels(px);
+        tex.Apply(false, false);
+
+        flatMapMoonTex = tex;
+
+        return flatMapMoonTex;
+    }
+
+    private static Material FlatMapMarsMaterial()
+    {
+        return FlatMapUnlit(FlatMapMarsTexture());
+    }
+
+    private static Texture2D FlatMapMarsTexture()
+    {
+        if (flatMapMarsTex != null)
+            return flatMapMarsTex;
+
+        const int size = 512;
+
+        Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32,
+                false);
+        Color[] px = new Color[size * size];
+
+        Color rust   = new Color(0.72f, 0.33f, 0.17f);
+        Color dark   = new Color(0.4f, 0.19f, 0.12f);
+        Color dust   = new Color(0.86f, 0.53f, 0.3f);
+        Color polar  = new Color(0.93f, 0.88f, 0.8f);
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)size;
+                float v = y / (float)size;
+
+                float warp = Mathf.PerlinNoise(u * 6.5f, v * 6.5f);
+                float maria = Mathf.PerlinNoise(u * 4.1f + 7f, v * 4.1f);
+                float grain = Mathf.PerlinNoise(u * 26f, v * 26f);
+
+                Color c = Color.Lerp(rust, dark,
+                        Mathf.Clamp01((maria - 0.42f) * 2.6f));
+                c = Color.Lerp(c, dust,
+                        Mathf.Clamp01((warp - 0.55f) * 2.2f));
+
+                // Polar smear: a pale cap that the noise chews
+                // into an irregular edge instead of a clean band.
+                float cap = 1f - Mathf.Abs(v - 0.5f) * 2f;
+                float pole = Mathf.Clamp01((Mathf.Abs(v - 0.06f) < 0.09f
+                        ? 1f - Mathf.Abs(v - 0.06f) / 0.09f : 0f)
+                        + (Mathf.Abs(v - 0.94f) < 0.09f
+                        ? 1f - Mathf.Abs(v - 0.94f) / 0.09f : 0f));
+
+                c = Color.Lerp(c, polar,
+                        Mathf.Clamp01(pole * (0.6f + warp * 0.7f)));
+
+                // Crater freckles.
+                if (grain > 0.78f)
+                    c = Color.Lerp(c, dark, (grain - 0.78f) * 3f);
+
+                px[y * size + x] = c;
+            }
+        }
+
+        tex.SetPixels(px);
+        tex.Apply(false, false);
+
+        flatMapMarsTex = tex;
+
+        return flatMapMarsTex;
+    }
+
+    private static Material FlatMapEarthMaterial()
+    {
+        return FlatMapUnlit(FlatMapEarthTexture());
+    }
+
+    private static Texture2D FlatMapEarthTexture()
+    {
+        if (flatMapEarthTex != null)
+            return flatMapEarthTex;
+
+        const int size = 512;
+
+        Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32,
+                false);
+        Color[] px = new Color[size * size];
+
+        Color ocean  = new Color(0.08f, 0.3f, 0.62f);
+        Color deep   = new Color(0.04f, 0.16f, 0.4f);
+        Color land   = new Color(0.2f, 0.45f, 0.2f);
+        Color sand   = new Color(0.65f, 0.58f, 0.34f);
+        Color cloud  = new Color(0.96f, 0.97f, 1f);
+        Color ice    = new Color(0.88f, 0.93f, 0.98f);
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)size;
+                float v = y / (float)size;
+
+                float cont = Mathf.PerlinNoise(u * 4.6f + 3f, v * 4.6f);
+                float edge = Mathf.PerlinNoise(u * 13f, v * 13f);
+                float swirl = Mathf.PerlinNoise(u * 7.2f + 11f, v * 3.4f);
+
+                Color c = Color.Lerp(ocean, deep,
+                        Mathf.Clamp01((0.5f - cont) * 2.4f));
+
+                if (cont > 0.53f + edge * 0.1f)
+                    c = Color.Lerp(c, land,
+                            Mathf.Clamp01((cont - 0.53f) * 4f));
+
+                if (cont > 0.68f && edge > 0.55f)
+                    c = Color.Lerp(c, sand, 0.6f);
+
+                // Ice caps, chewed by noise.
+                if (v < 0.08f + edge * 0.04f || v > 0.92f - edge * 0.04f)
+                    c = Color.Lerp(c, ice, 0.85f);
+
+                // Cloud bands: white where the swirl peaks, over
+                // sea AND land, never symmetric.
+                if (swirl > 0.62f)
+                    c = Color.Lerp(c, cloud,
+                            Mathf.Clamp01((swirl - 0.62f) * 2.6f));
+
+                px[y * size + x] = c;
+            }
+        }
+
+        tex.SetPixels(px);
+        tex.Apply(false, false);
+
+        flatMapEarthTex = tex;
+
+        return flatMapEarthTex;
+    }
+
+    // ------------------------------------------------------------------
+    // Dressing: everything that turns the yard into a PLACE - pad
+    // markings where you land, floodlights raking the yard, the
+    // utility run along the wall, a fuel tank and pump house,
+    // crates and barrels, roof furniture, scree at the mountain's
+    // foot. Yard pieces hang off the root; everything anchored to
+    // the BUILDING hangs off baseParent so the base's scale takes
+    // it along.
+    // ------------------------------------------------------------------
+    private static void FlatMapDress(Transform parent, Transform baseParent,
+            Material deckMat, Material wallMat, Material postMat,
+            Material lampMat, Material hazMat, Material crateMat,
+            Material paintMat, Material beaconMat, Material rockMat)
+    {
+        // ---- landing pad: four corner brackets around the spot
+        // you arrive on, thin enough to walk straight over.
+        const float pad = 13f;
+
+        for (int i = 0; i < 4; i++)
+        {
+            float sx = (i & 1) == 0 ? -1f : 1f;
+            float sz = (i & 2) == 0 ? -1f : 1f;
+
+            FlatMapCube(parent, new Vector3(sx * (pad - 3.5f), 0.07f, sz * pad),
+                    new Vector3(7f, 0.12f, 0.5f), paintMat);
+            FlatMapCube(parent, new Vector3(sx * pad, 0.07f, sz * (pad - 3.5f)),
+                    new Vector3(0.5f, 0.12f, 7f), paintMat);
+        }
+
+        // ---- floodlights: two masts with canted heads and amber
+        // faces, aimed back at the pad so the landing spot is lit
+        // from two sides instead of sitting in flat daylight. The
+        // west mast stands south of the ENLARGED base footprint
+        // (z < 27.5), not where the small one used to be.
+        Vector3[] mastAt  = { new Vector3(-30f, 0f, 16f),
+                              new Vector3( 24f, 0f, -20f) };
+
+        foreach (Vector3 at in mastAt)
+        {
+            Vector3 toPad = (Vector3.zero - at).normalized;
+            float yaw = Mathf.Atan2(toPad.x, toPad.z) * Mathf.Rad2Deg;
+
+            FlatMapCyl(parent, at + Vector3.up * 5f,
+                    new Vector3(0.5f, 5f, 0.5f), postMat);
+
+            Vector3 headPos = at + Vector3.up * 10.4f;
+            Quaternion headRot = Quaternion.Euler(28f, yaw, 0f);
+
+            GameObject head = FlatMapCube(parent, headPos,
+                    new Vector3(3f, 1f, 1.6f), postMat);
+            head.transform.localRotation = headRot;
+
+            GameObject face = FlatMapCube(parent,
+                    headPos + headRot * new Vector3(0f, -0.2f, 0.85f),
+                    new Vector3(2.4f, 0.5f, 0.1f), beaconMat);
+            face.transform.localRotation = headRot;
+        }
+
+        // ---- strip light over the door, under the roof eave: the
+        // entrance reads amber from anywhere in the yard.
+        FlatMapCube(baseParent, new Vector3(-37.85f, 15.55f, 65f),
+                new Vector3(0.3f, 0.55f, 9f), beaconMat);
+        FlatMapCube(baseParent, new Vector3(-37.8f, 15.95f, 65f),
+                new Vector3(0.55f, 0.3f, 9.6f), postMat);
+
+        // ---- utility run along the outside of the south wall:
+        // two pipe lines on risers with bracket plates. The
+        // building has services, not just walls.
+        const float pipeZ = 89.35f;
+
+        FlatMapCube(baseParent, new Vector3(-70f, 5.4f, pipeZ),
+                new Vector3(56f, 0.7f, 0.7f), postMat);
+        FlatMapCube(baseParent, new Vector3(-70f, 6.35f, pipeZ),
+                new Vector3(56f, 0.45f, 0.45f), postMat);
+
+        for (int i = 0; i < 5; i++)
+        {
+            float px = -96f + i * 12f;
+
+            FlatMapCube(baseParent, new Vector3(px, 3.7f, pipeZ),
+                    new Vector3(0.6f, 3.4f, 0.9f), postMat);
+            FlatMapCube(baseParent, new Vector3(px, 5.6f, pipeZ),
+                    new Vector3(1.6f, 2.4f, 1f), postMat);
+        }
+
+        // ---- fuel tank on saddles in the south yard, fed from
+        // the wall run: the biggest silhouette outside the base.
+        Vector3 tankPos = new Vector3(-70f, 2.1f, 101f);
+
+        FlatMapCyl(baseParent, tankPos, new Vector3(3.2f, 7f, 3.2f), postMat,
+                Quaternion.Euler(0f, 0f, 90f));
+
+        FlatMapCube(baseParent, new Vector3(-75f, 0.3f, 101f),
+                new Vector3(2.4f, 0.6f, 3.6f), wallMat);
+        FlatMapCube(baseParent, new Vector3(-65f, 0.3f, 101f),
+                new Vector3(2.4f, 0.6f, 3.6f), wallMat);
+
+        // Feed line from the wall run into the tank skin.
+        FlatMapCube(baseParent, new Vector3(-60f, 3.6f, 94.6f),
+                new Vector3(0.5f, 0.5f, 10f), postMat);
+        FlatMapCube(baseParent, new Vector3(-60f, 3.15f, 99.3f),
+                new Vector3(0.5f, 1.1f, 0.5f), postMat);
+
+        // Hazard band around the tank's belly.
+        FlatMapCube(baseParent, new Vector3(-70f, 2.1f, 101f),
+                new Vector3(14.1f, 0.9f, 3.3f), hazMat);
+
+        // ---- pump house: a small block at the tank's flank with
+        // its own roof lip and a lit door plate.
+        FlatMapCube(baseParent, new Vector3(-34f, 2.5f, 101f),
+                new Vector3(7f, 5f, 6f), wallMat);
+        FlatMapCube(baseParent, new Vector3(-34f, 5.3f, 101f),
+                new Vector3(8f, 0.6f, 7f), deckMat);
+        FlatMapCube(baseParent, new Vector3(-30.4f, 2.4f, 101f),
+                new Vector3(0.3f, 3.2f, 2.6f), postMat);
+        FlatMapCube(baseParent, new Vector3(-30.2f, 4.4f, 101f),
+                new Vector3(0.25f, 0.5f, 2.6f), beaconMat);
+
+        // ---- yard clutter: two crate clusters on pallets with
+        // barrels alongside - places to stand behind, corners for
+        // the eye to catch on.
+        FlatMapCube(baseParent, new Vector3(-24f, 0.15f, 52f),
+                new Vector3(6f, 0.3f, 5f), deckMat);
+        FlatMapCube(baseParent, new Vector3(-25f, 2.05f, 52f),
+                new Vector3(3.5f, 3.5f, 3.5f), crateMat, 12f);
+        FlatMapCube(baseParent, new Vector3(-22.4f, 1.7f, 53.6f),
+                new Vector3(2.8f, 2.8f, 2.8f), crateMat, -18f);
+        FlatMapCube(baseParent, new Vector3(-24.9f, 4.45f, 51.7f),
+                new Vector3(2.6f, 2.6f, 2.6f), crateMat, 30f);
+
+        FlatMapCyl(baseParent, new Vector3(-20f, 1.1f, 47.6f),
+                new Vector3(1.7f, 1.1f, 1.7f), postMat);
+        FlatMapCyl(baseParent, new Vector3(-18.4f, 1.1f, 49.2f),
+                new Vector3(1.7f, 1.1f, 1.7f), hazMat);
+
+        FlatMapCube(baseParent, new Vector3(-58f, 1.5f, 30f),
+                new Vector3(3f, 3f, 3f), crateMat, -14f);
+        FlatMapCube(baseParent, new Vector3(-54.6f, 1.25f, 31.4f),
+                new Vector3(2.5f, 2.5f, 2.5f), crateMat, 22f);
+        FlatMapCyl(baseParent, new Vector3(-61.4f, 1.1f, 28.6f),
+                new Vector3(1.7f, 1.1f, 1.7f), postMat);
+
+        // ---- roof furniture: a vent, a cable trough running from
+        // under the gun to the vent, a hatch, amber markers at the
+        // parapet corners so the deck edge reads at night.
+        FlatMapCube(baseParent, new Vector3(-46f, 18.4f, 46f),
+                new Vector3(4f, 1.8f, 3f), postMat);
+        FlatMapCube(baseParent, new Vector3(-46f, 19.45f, 46f),
+                new Vector3(4.6f, 0.3f, 3.6f), deckMat);
+
+        Vector3 cableA = new Vector3(-70f, 65f);
+        Vector3 cableB = new Vector3(-46f, 46f);
+        Vector3 cableD = cableB - cableA;
+
+        FlatMapCube(baseParent,
+                new Vector3((cableA.x + cableB.x) * 0.5f, 17.57f,
+                            (cableA.y + cableB.y) * 0.5f),
+                new Vector3(cableD.magnitude, 0.14f, 0.5f), postMat,
+                Mathf.Atan2(-cableD.y, cableD.x) * Mathf.Rad2Deg);
+
+        FlatMapCube(baseParent, new Vector3(-58f, 17.65f, 78f),
+                new Vector3(5f, 0.3f, 4f), deckMat);
+        FlatMapCube(baseParent, new Vector3(-58f, 18.1f, 78f),
+                new Vector3(2f, 0.6f, 0.4f), postMat);
+
+        Vector3[] markers =
+        {
+            new Vector3(-37.2f, 17.7f, 40.2f),
+            new Vector3(-37.2f, 17.7f, 89.8f),
+            new Vector3(-102.8f, 17.7f, 40.2f),
+            new Vector3(-102.8f, 17.7f, 89.8f),
+        };
+
+        foreach (Vector3 m in markers)
+            FlatMapCube(baseParent, m, new Vector3(1f, 0.35f, 1f), beaconMat);
+
+        // ---- scree at the mountain's foot: small chips dropped
+        // onto the REAL surface by raycast, so none of them can
+        // end up buried inside the cone - the mountain rises out
+        // of rubble instead of standing on a bare plane.
+        if (flatMapBoulderMeshes != null)
+        {
+            for (int i = 0; i < 14; i++)
+            {
+                float ang = i / 14f * Mathf.PI * 2f + Random.Range(-0.2f, 0.2f);
+                float rad = Random.Range(56f, 76f);
+
+                Vector3 above = new Vector3(85f + Mathf.Cos(ang) * rad, 70f,
+                                            -70f + Mathf.Sin(ang) * rad);
+
+                if (!Physics.Raycast(above, Vector3.down, out RaycastHit hit,
+                                     140f) ||
+                    hit.collider == null ||
+                    !hit.transform.IsChildOf(parent))
+                    continue;
+
+                Mesh smesh = flatMapBoulderMeshes[
+                        Random.Range(0, flatMapBoulderMeshes.Length)];
+
+                if (smesh == null)
+                    continue;
+
+                GameObject chip = new GameObject("RIFTIX_FlatMapScree");
+                chip.transform.SetParent(parent, false);
+                chip.transform.localPosition =
+                        parent.InverseTransformPoint(hit.point) -
+                        Vector3.up * 0.25f;
+                chip.transform.localRotation =
+                        Quaternion.Euler(0f, Random.Range(0f, 360f), 0f);
+                chip.transform.localScale =
+                        Vector3.one * Random.Range(0.35f, 0.9f);
+
+                chip.AddComponent<MeshFilter>().sharedMesh = smesh;
+
+                Renderer chipRenderer = chip.AddComponent<MeshRenderer>();
+
+                if (chipRenderer != null)
+                    SetFxMaterial(chipRenderer, rockMat);
+
+                chip.AddComponent<MeshCollider>().sharedMesh = smesh;
+            }
+
+            // Outcrops ON the slope: raycast down onto the real
+            // collider so each one beds into the rock it stands
+            // on - the mountain has shoulders, not a clean cone.
+            // Angles are offset clear of the gun's fire corridor
+            // (the barrel aims up the slope at ~139 degrees), so
+            // the first shot still finds bare mountain.
+            for (int i = 0; i < 5; i++)
+            {
+                float ang = i / 5f * Mathf.PI * 2f + 0.63f +
+                            Random.Range(-0.3f, 0.3f);
+                float rad = Random.Range(30f, 46f);
+
+                Vector3 above = new Vector3(85f + Mathf.Cos(ang) * rad, 80f,
+                                            -70f + Mathf.Sin(ang) * rad);
+
+                if (!Physics.Raycast(above, Vector3.down, out RaycastHit hit,
+                                     160f) ||
+                    hit.collider == null ||
+                    !hit.transform.IsChildOf(parent))
+                    continue;
+
+                Mesh omesh = flatMapBoulderMeshes[
+                        Random.Range(0, flatMapBoulderMeshes.Length)];
+
+                if (omesh == null)
+                    continue;
+
+                GameObject outcrop = new GameObject("RIFTIX_FlatMapOutcrop");
+                outcrop.transform.SetParent(parent, false);
+                outcrop.transform.localPosition =
+                        parent.InverseTransformPoint(hit.point) -
+                        Vector3.up * 0.35f;
+                outcrop.transform.localRotation =
+                        Quaternion.Euler(0f, Random.Range(0f, 360f), 0f);
+                outcrop.transform.localScale =
+                        Vector3.one * Random.Range(1.7f, 3.4f);
+
+                outcrop.AddComponent<MeshFilter>().sharedMesh = omesh;
+
+                Renderer outcropRenderer = outcrop.AddComponent<MeshRenderer>();
+
+                if (outcropRenderer != null)
+                    SetFxMaterial(outcropRenderer, rockMat);
+
+                outcrop.AddComponent<MeshCollider>().sharedMesh = omesh;
+            }
+        }
+    }
+
+    // Cylinder primitive: Unity's cylinder is one metre across and
+    // two tall, so the scale carries that in.
+    private static GameObject FlatMapCyl(Transform parent, Vector3 localPos,
+            Vector3 scale, Material mat, Quaternion? rot = null)
+    {
+        GameObject cyl = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        cyl.transform.SetParent(parent, false);
+        cyl.transform.localPosition = localPos;
+        cyl.transform.localScale    = scale;
+        cyl.transform.localRotation = rot ?? Quaternion.identity;
+
+        Renderer renderer = cyl.GetComponent<Renderer>();
+
+        if (renderer != null)
+            SetFxMaterial(renderer, mat);
+
+        return cyl;
+    }
+
+    // The crater's debris chip: a jittered octahedron with every
+    // triangle carrying its own vertices, so the faces stay FLAT -
+    // the same low-poly language as the rock it came from. Winding
+    // is checked against the centre so no face faces inward.
+    private static Mesh FlatMapChipMesh()
+    {
+        if (flatMapChipMesh != null)
+        {
+            Object.Destroy(flatMapChipMesh);
+            flatMapChipMesh = null;
+        }
+
+        Vector3[] c = new Vector3[6];
+        c[0] = new Vector3( 0.55f,  0.18f, -0.10f);
+        c[1] = new Vector3(-0.40f,  0.30f,  0.35f);
+        c[2] = new Vector3(-0.15f, -0.28f,  0.50f);
+        c[3] = new Vector3( 0.20f, -0.35f, -0.45f);
+        c[4] = new Vector3( 0.05f,  0.55f,  0.15f);
+        c[5] = new Vector3(-0.05f, -0.50f, -0.05f);
+
+        int[,] tris =
+        {
+            { 4, 0, 1 }, { 4, 1, 2 }, { 4, 2, 3 }, { 4, 3, 0 },
+            { 5, 1, 0 }, { 5, 2, 1 }, { 5, 3, 2 }, { 5, 0, 3 },
+        };
+
+        Vector3[] verts = new Vector3[24];
+        Vector2[] uv    = new Vector2[24];
+        int[]      idx  = new int[24];
+
+        for (int f = 0; f < 8; f++)
+        {
+            int a = tris[f, 0];
+            int b = tris[f, 1];
+            int d = tris[f, 2];
+
+            Vector3 n = Vector3.Cross(c[b] - c[a], c[d] - c[a]);
+            Vector3 mid = (c[a] + c[b] + c[d]) / 3f;
+
+            if (Vector3.Dot(n, mid) < 0f)
+                (b, d) = (d, b);
+
+            for (int k = 0; k < 3; k++)
+            {
+                int src  = k == 0 ? a : k == 1 ? b : d;
+                int dest = f * 3 + k;
+
+                verts[dest] = c[src];
+                uv[dest]    = new Vector2(c[src].x + 0.5f, c[src].z + 0.5f);
+                idx[dest]   = dest;
+            }
+        }
+
+        Mesh mesh = new Mesh
+        {
+            name      = "RIFTIX_FlatMapChip",
+            vertices  = verts,
+            uv        = uv,
+            triangles = idx,
+        };
+
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+
+        flatMapChipMesh = mesh;
+        return mesh;
+    }
+
+    // The fracture web: cracks that walk out from the middle with
+    // their heading chewed by noise, thinning as they go - no
+    // straight spokes, no symmetry.
+    private static Texture2D FlatMapCrackTexture()
+    {
+        if (flatMapCrackTex != null)
+            return flatMapCrackTex;
+
+        const int size = 256;
+        flatMapCrackTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        flatMapCrackTex.wrapMode = TextureWrapMode.Clamp;
+
+        Color[] px = new Color[size * size];
+
+        float mid = size * 0.5f;
+
+        for (int k = 0; k < 15; k++)
+        {
+            float ang   = k / 15f * Mathf.PI * 2f + Random.Range(-0.35f, 0.35f);
+            float x     = mid;
+            float y     = mid;
+            float len   = Random.Range(size * 0.26f, size * 0.47f);
+            float walked = 0f;
+
+            while (walked < len)
+            {
+                ang += (Mathf.PerlinNoise(k * 7.3f, walked * 0.05f) - 0.5f)
+                       * 0.55f;
+                x += Mathf.Cos(ang) * 2.2f;
+                y += Mathf.Sin(ang) * 2.2f;
+                walked += 2.2f;
+
+                int ix = (int)x;
+                int iy = (int)y;
+
+                if (ix < 1 || iy < 1 || ix >= size - 1 || iy >= size - 1)
+                    break;
+
+                float a = Mathf.Clamp01(0.95f - (walked / len) * 0.85f);
+
+                for (int oy = -1; oy <= 1; oy++)
+                for (int ox = -1; ox <= 1; ox++)
+                {
+                    int j  = (iy + oy) * size + (ix + ox);
+                    float w = (ox == 0 && oy == 0) ? a : a * 0.3f;
+
+                    if (px[j].a < w)
+                        px[j] = new Color(0.02f, 0.02f, 0.025f, w);
+                }
+            }
+        }
+
+        // Crushed stress at the centre of the web.
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float d = Vector2.Distance(new Vector2(x, y),
+                                           new Vector2(mid, mid)) /
+                          (size * 0.5f);
+                float a = Mathf.Clamp01(1f - d) * 0.30f;
+                int   j = y * size + x;
+
+                if (px[j].a < a)
+                    px[j] = new Color(0.03f, 0.03f, 0.035f, a);
+            }
+        }
+
+        flatMapCrackTex.SetPixels(px);
+        flatMapCrackTex.Apply();
+
+        return flatMapCrackTex;
+    }
+
+    private static GameObject FlatMapCube(Transform parent, Vector3 localPos,
+            Vector3 scale, Material mat, float yaw = 0f)
+    {
+        GameObject cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        cube.transform.SetParent(parent, false);
+        cube.transform.localPosition = localPos;
+        cube.transform.localScale    = scale;
+
+        if (yaw != 0f)
+            cube.transform.localRotation = Quaternion.Euler(0f, yaw, 0f);
+
+        Renderer renderer = cube.GetComponent<Renderer>();
+
+        if (renderer != null)
+            SetFxMaterial(renderer, mat);
+
+        return cube;
+    }
+
+    private static Mesh flatMapMountainMesh;
+
+    // The mountain: a faceted, noise-torn cone in the game's
+    // low-poly language - gullies that lean as they climb, an
+    // irregular footprint, every triangle carrying its own vertices
+    // so the faces stay FLAT. A smooth symmetric cone is the
+    // primitive tell this is built to avoid.
+    private static void BuildFlatMapMountain(Transform parent, Vector3 at, Material mat)
+    {
+        if (flatMapMountainMesh == null)
+            flatMapMountainMesh = BuildFlatMapMountainMesh();
+
+        GameObject go = new GameObject("RIFTIX_FlatMapMountain");
+        go.transform.SetParent(parent, false);
+        go.transform.localPosition = at;
+
+        go.AddComponent<MeshFilter>().sharedMesh = flatMapMountainMesh;
+
+        Renderer renderer = go.AddComponent<MeshRenderer>();
+
+        if (renderer != null)
+            SetFxMaterial(renderer, mat);
+
+        // Climbable: GT hands grab colliders, and a static
+        // non-convex mesh collider is exactly what world rock is.
+        go.AddComponent<MeshCollider>().sharedMesh = flatMapMountainMesh;
+    }
+
+    private static Mesh BuildFlatMapMountainMesh()
+    {
+        // Dense enough that the beam's craters have vertices to
+        // move: at 26 x 15 a hit spanning twelve metres touched
+        // four points and read as a crease, not a dent.
+        const int     segments = 40;
+        const int     rings    = 24;
+        const float   height   = 52f;
+        const float   radius   = 62f;
+
+        Vector3[] grid   = new Vector3[rings * segments];
+        Vector2[] gridUv = new Vector2[rings * segments];
+
+        for (int r = 0; r < rings; r++)
+        {
+            // 0 at the base, 0.94 near the top - the apex fan
+            // closes the rest, so no ring degenerates to a point.
+            float t     = r / (float)(rings - 1) * 0.94f;
+            float y     = Mathf.Pow(t, 1.12f) * height;
+            float ringR = radius * Mathf.Pow(1f - t, 1.35f);
+
+            for (int s = 0; s < segments; s++)
+            {
+                float ang = s / (float)segments * Mathf.PI * 2f;
+                float cx  = Mathf.Cos(ang);
+                float cz  = Mathf.Sin(ang);
+
+                // Ridged noise: gullies running up the slope that
+                // lean as they climb - the silhouette never repeats
+                // around the cone.
+                float n = Mathf.PerlinNoise(cx * 2.1f + t * 1.6f + 3.7f,
+                                             cz * 2.1f + t * 1.6f + 3.7f);
+                float ridge = 0.70f + 0.60f * n;
+
+                // Height jitter only mid-slope: flush at the base
+                // (no floating skirt) and converged at the apex.
+                float yj = y + (Mathf.PerlinNoise(cx * 3.3f + 9.1f, cz * 3.3f + 9.1f) - 0.5f)
+                                * 9f * (t * (1f - t) * 4f);
+
+                grid[r * segments + s] =
+                        new Vector3(cx * ringR * ridge, yj, cz * ringR * ridge);
+                gridUv[r * segments + s] =
+                        new Vector2(s / (float)segments * 4f, t);
+            }
+        }
+
+        List<Vector3> verts = new List<Vector3>(rings * segments * 6);
+        List<Vector2> uvs   = new List<Vector2>(rings * segments * 6);
+        List<int>     tris  = new List<int>(rings * segments * 6);
+
+        for (int r = 0; r < rings - 1; r++)
+        {
+            for (int s = 0; s < segments; s++)
+            {
+                int s1 = (s + 1) % segments;
+
+                FlatMapFacet(verts, uvs, tris,
+                        grid[r * segments + s], gridUv[r * segments + s],
+                        grid[r * segments + s1], gridUv[r * segments + s1],
+                        grid[(r + 1) * segments + s], gridUv[(r + 1) * segments + s]);
+
+                FlatMapFacet(verts, uvs, tris,
+                        grid[r * segments + s1], gridUv[r * segments + s1],
+                        grid[(r + 1) * segments + s1], gridUv[(r + 1) * segments + s1],
+                        grid[(r + 1) * segments + s], gridUv[(r + 1) * segments + s]);
+            }
+        }
+
+        // Apex fan.
+        Vector3 apex   = new Vector3(0f, height, 0f);
+        Vector2 apexUv = new Vector2(0.5f, 1f);
+
+        for (int s = 0; s < segments; s++)
+        {
+            int s1 = (s + 1) % segments;
+
+            FlatMapFacet(verts, uvs, tris,
+                    grid[(rings - 1) * segments + s], gridUv[(rings - 1) * segments + s],
+                    grid[(rings - 1) * segments + s1], gridUv[(rings - 1) * segments + s1],
+                    apex, apexUv);
+        }
+
+        Mesh mesh = new Mesh();
+        mesh.name = "RIFTIX_FlatMapMountain";
+        mesh.SetVertices(verts);
+        mesh.SetUVs(0, uvs);
+        mesh.SetTriangles(tris, 0);
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+
+        return mesh;
+    }
+
+    // One faceted triangle: every vertex duplicated (flat shading)
+    // and wound OUTWARD - the cross product is tested against the
+    // direction off the mountain's own axis, so no face can end up
+    // inside-out.
+    private static void FlatMapFacet(List<Vector3> verts, List<Vector2> uvs,
+            List<int> tris, Vector3 a, Vector2 au, Vector3 b, Vector2 bu,
+            Vector3 c, Vector2 cu)
+    {
+        Vector3 n       = Vector3.Cross(b - a, c - a);
+        Vector3 mid     = (a + b + c) / 3f;
+        Vector3 outward = new Vector3(mid.x, 0f, mid.z);
+
+        if (Vector3.Dot(n, outward) < 0f)
+        {
+            (b, c)   = (c, b);
+            (bu, cu) = (cu, bu);
+        }
+
+        int i = verts.Count;
+
+        verts.Add(a); uvs.Add(au);
+        verts.Add(b); uvs.Add(bu);
+        verts.Add(c); uvs.Add(cu);
+
+        tris.Add(i);
+        tris.Add(i + 1);
+        tris.Add(i + 2);
+    }
+
+    // ------------------------------------------------------------------
+    // The base: a concrete bunker with a real interior - front door,
+    // ribbon windows, a partitioned back room with crates, a lit
+    // console, stairs up the outside to the roof, and the roof
+    // itself as the gun deck (the plant override stands the BFG
+    // 10000 there). Scale is deliberate: 14 metre walls, a 70 x 54
+    // roof - the gun is seventy metres long, so its base has to
+    // LOOK like it can hold it.
+    // ------------------------------------------------------------------
+    private static void FlatMapBunker(Transform parent, Material deckMat,
+            Material wallMat, Material postMat, Material lampMat,
+            Material hazMat, Material crateMat)
+    {
+        // Foundation: 70 x 54, top at y=2 - a step up from the
+        // slab, with a three metre apron in front of the wall.
+        FlatMapCube(parent, new Vector3(-70f, 1f, 65f),
+                new Vector3(70f, 2f, 54f), deckMat);
+
+        // Front wall faces +x: two segments + lintel, a twelve
+        // metre doorway you can actually swing through.
+        FlatMapCube(parent, new Vector3(-39f, 9f, 50f),
+                new Vector3(2f, 14f, 18f), wallMat);
+        FlatMapCube(parent, new Vector3(-39f, 9f, 80f),
+                new Vector3(2f, 14f, 18f), wallMat);
+        FlatMapCube(parent, new Vector3(-39f, 13.5f, 65f),
+                new Vector3(2f, 5f, 12f), wallMat);
+
+        // Back and side walls: lower + upper bands with a slit
+        // between them - the ribbon window. Light gets in, nobody
+        // does.
+        FlatMapCube(parent, new Vector3(-101f, 7f, 65f),
+                new Vector3(2f, 10f, 48f), wallMat);
+        FlatMapCube(parent, new Vector3(-101f, 14.75f, 65f),
+                new Vector3(2f, 2.5f, 48f), wallMat);
+        FlatMapCube(parent, new Vector3(-70f, 7f, 42f),
+                new Vector3(64f, 10f, 2f), wallMat);
+        FlatMapCube(parent, new Vector3(-70f, 14.75f, 42f),
+                new Vector3(64f, 2.5f, 2f), wallMat);
+        FlatMapCube(parent, new Vector3(-70f, 7f, 88f),
+                new Vector3(64f, 10f, 2f), wallMat);
+        FlatMapCube(parent, new Vector3(-70f, 14.75f, 88f),
+                new Vector3(64f, 2.5f, 2f), wallMat);
+
+        // Roof slab with a three metre eave, top y=17.5.
+        FlatMapCube(parent, new Vector3(-70f, 16.75f, 65f),
+                new Vector3(70f, 1.5f, 54f), deckMat);
+
+        // Parapet, gapped on the west edge where the stairs land.
+        FlatMapCube(parent, new Vector3(-35.75f, 18.5f, 65f),
+                new Vector3(1.5f, 2f, 54f), postMat);
+        FlatMapCube(parent, new Vector3(-104.25f, 18.5f, 49.5f),
+                new Vector3(1.5f, 2f, 23f), postMat);
+        FlatMapCube(parent, new Vector3(-104.25f, 18.5f, 82f),
+                new Vector3(1.5f, 2f, 20f), postMat);
+        FlatMapCube(parent, new Vector3(-70f, 18.5f, 91.25f),
+                new Vector3(70f, 2f, 1.5f), postMat);
+        FlatMapCube(parent, new Vector3(-70f, 18.5f, 38.75f),
+                new Vector3(70f, 2f, 1.5f), postMat);
+
+        // Stairs: solid steps up the outside of the west wall,
+        // landing in the parapet gap straight onto the roof deck.
+        for (int i = 0; i < 12; i++)
+        {
+            float top = (i + 1) * (17.5f / 12f);
+
+            FlatMapCube(parent, new Vector3(-106.5f, top * 0.5f, 42.2f + i * 2.4f),
+                    new Vector3(4f, top, 2.4f), deckMat);
+        }
+
+        // The inner room: a partition with its own doorway, so the
+        // base has an inside you can walk - back room for crates,
+        // main hall for the console.
+        FlatMapCube(parent, new Vector3(-75f, 7f, 57.5f),
+                new Vector3(2f, 10f, 33f), wallMat);
+        FlatMapCube(parent, new Vector3(-75f, 7f, 86.5f),
+                new Vector3(2f, 10f, 5f), wallMat);
+        FlatMapCube(parent, new Vector3(-75f, 13.5f, 79f),
+                new Vector3(2f, 5f, 10f), wallMat);
+
+        // Crates in the back room.
+        FlatMapCube(parent, new Vector3(-95f, 4f, 50f),
+                new Vector3(4f, 4f, 4f), crateMat);
+        FlatMapCube(parent, new Vector3(-88f, 3.5f, 46f),
+                new Vector3(3f, 3f, 3f), crateMat, 18f);
+        FlatMapCube(parent, new Vector3(-92f, 4.5f, 58f),
+                new Vector3(5f, 5f, 4f), crateMat, -12f);
+
+        // The console in the main hall, facing the door: a dark
+        // desk with a lit green top - the gun's control station.
+        FlatMapCube(parent, new Vector3(-50f, 3.25f, 65f),
+                new Vector3(8f, 2.5f, 3f), postMat);
+        FlatMapCube(parent, new Vector3(-50f, 4.65f, 65f),
+                new Vector3(7.4f, 0.3f, 2.4f), lampMat);
+
+        // ---- the hall as a WORKING room, not a box: a shelving
+        // rack against the north wall stacked with boxes, a
+        // workbench under the south ribbon slit, ceiling pipe
+        // runs on hangers, a wall monitor over the console side,
+        // barrels by the partition door, an ammo stack by the
+        // entrance, and two hanging lamp cans.
+
+        // Shelving rack: uprights, three deck boards, boxes -
+        // stood against the north wall's lower band.
+        FlatMapCube(parent, new Vector3(-62f, 6f, 44.6f),
+                new Vector3(0.5f, 8f, 0.5f), postMat);
+        FlatMapCube(parent, new Vector3(-54f, 6f, 44.6f),
+                new Vector3(0.5f, 8f, 0.5f), postMat);
+
+        for (int s = 0; s < 3; s++)
+            FlatMapCube(parent, new Vector3(-58f, 4f + s * 2.5f, 44.9f),
+                    new Vector3(8f, 0.3f, 2.5f), deckMat);
+
+        FlatMapCube(parent, new Vector3(-60.4f, 5.1f, 44.9f),
+                new Vector3(2.4f, 1.9f, 2f), crateMat, 8f);
+        FlatMapCube(parent, new Vector3(-55.6f, 7.6f, 45f),
+                new Vector3(2.8f, 1.9f, 2.1f), crateMat, -11f);
+        FlatMapCube(parent, new Vector3(-58.6f, 10.1f, 44.8f),
+                new Vector3(2.2f, 1.9f, 1.9f), crateMat, 17f);
+
+        // Workbench: top on four legs against the south wall,
+        // tool strip lit green on the wall above it.
+        FlatMapCube(parent, new Vector3(-58f, 4.6f, 85f),
+                new Vector3(7f, 0.4f, 2.6f), deckMat);
+
+        Vector3[] legs =
+        {
+            new Vector3(-61f, 3.2f, 84f),
+            new Vector3(-55f, 3.2f, 84f),
+            new Vector3(-61f, 3.2f, 86f),
+            new Vector3(-55f, 3.2f, 86f),
+        };
+
+        foreach (Vector3 leg in legs)
+            FlatMapCube(parent, leg, new Vector3(0.4f, 2.4f, 0.4f), postMat);
+
+        FlatMapCube(parent, new Vector3(-58f, 7.2f, 86.8f),
+                new Vector3(6f, 0.4f, 0.2f), lampMat);
+
+        // Ceiling pipe runs with hangers, down the length of the
+        // hall - the room has services overhead too.
+        FlatMapCube(parent, new Vector3(-58f, 15.2f, 58f),
+                new Vector3(30f, 0.5f, 0.5f), postMat);
+        FlatMapCube(parent, new Vector3(-58f, 15.2f, 72f),
+                new Vector3(30f, 0.5f, 0.5f), postMat);
+
+        for (int i = 0; i < 3; i++)
+        {
+            float hx = -70f + i * 12f;
+
+            FlatMapCube(parent, new Vector3(hx, 15.6f, 58f),
+                    new Vector3(0.18f, 1f, 0.18f), postMat);
+            FlatMapCube(parent, new Vector3(hx, 15.6f, 72f),
+                    new Vector3(0.18f, 1f, 0.18f), postMat);
+        }
+
+        // Wall monitor: dark plate, glowing green screen, mounted
+        // on the solid front wall where the door's light falls.
+        FlatMapCube(parent, new Vector3(-40.2f, 9f, 50f),
+                new Vector3(0.35f, 4.5f, 5.5f), postMat);
+        FlatMapCube(parent, new Vector3(-39.98f, 9f, 50f),
+                new Vector3(0.1f, 3.6f, 4.6f), lampMat);
+
+        // Barrels by the partition doorway, ammo stack by the
+        // entrance - cover on both sides of the hall.
+        FlatMapCyl(parent, new Vector3(-70f, 3.1f, 50f),
+                new Vector3(1.7f, 1.1f, 1.7f), postMat);
+        FlatMapCyl(parent, new Vector3(-68f, 3.1f, 48f),
+                new Vector3(1.7f, 1.1f, 1.7f), hazMat);
+
+        FlatMapCube(parent, new Vector3(-44f, 3f, 70f),
+                new Vector3(2f, 2f, 2f), crateMat, 14f);
+        FlatMapCube(parent, new Vector3(-44.5f, 5f, 70.2f),
+                new Vector3(1.6f, 1.6f, 1.6f), crateMat, -22f);
+
+        // Hanging lamp cans: stem up to the deck, dark body,
+        // emissive floor plate - placed BETWEEN the pipe runs so
+        // nothing intersects overhead.
+        Vector3[] cans = { new Vector3(-58f, 15f, 50f),
+                           new Vector3(-58f, 15f, 80f) };
+
+        foreach (Vector3 can in cans)
+        {
+            FlatMapCube(parent, can + Vector3.up * 0.65f,
+                    new Vector3(0.15f, 1.3f, 0.15f), postMat);
+            FlatMapCube(parent, can, new Vector3(1.6f, 0.5f, 1.6f), postMat);
+            FlatMapCube(parent, can + Vector3.down * 0.33f,
+                    new Vector3(1.2f, 0.15f, 1.2f), lampMat);
+        }
+
+        // Lit corner posts on the apron.
+        for (int i = 0; i < 4; i++)
+        {
+            float sx = (i & 1) == 0 ? -1f : 1f;
+            float sz = (i & 2) == 0 ? -1f : 1f;
+
+            Vector3 post = new Vector3(-70f + sx * 32f, 4f, 65f + sz * 24.5f);
+
+            FlatMapCube(parent, post, new Vector3(1.4f, 4f, 1.4f), postMat);
+            FlatMapCube(parent, post + Vector3.up * 2.4f,
+                    new Vector3(1f, 0.8f, 1f), lampMat);
+        }
+
+        // Hazard paint: the foundation lip and the door threshold -
+        // warning stripes where feet and treads meet.
+        FlatMapCube(parent, new Vector3(-36.5f, 2.06f, 65f),
+                new Vector3(5f, 0.12f, 50f), hazMat);
+        FlatMapCube(parent, new Vector3(-36.5f, 2.06f, 65f),
+                new Vector3(5f, 0.12f, 14f), hazMat);
+
+        // The hall light and the green pool over the roof deck -
+        // both die with the root.
+        GameObject hallGo = new GameObject("RIFTIX_FlatMapHallLight");
+        hallGo.transform.SetParent(parent, false);
+        hallGo.transform.localPosition = new Vector3(-70f, 13f, 65f);
+
+        Light hall = hallGo.AddComponent<Light>();
+        hall.type       = LightType.Point;
+        hall.color      = new Color(1f, 0.9f, 0.75f);
+        hall.range      = 36f;
+        hall.intensity  = 4.5f;
+        hall.shadows    = LightShadows.None;
+
+        GameObject roofGo = new GameObject("RIFTIX_FlatMapRoofLight");
+        roofGo.transform.SetParent(parent, false);
+        roofGo.transform.localPosition = new Vector3(-70f, 27f, 65f);
+
+        Light roof = roofGo.AddComponent<Light>();
+        roof.type       = LightType.Point;
+        roof.color      = new Color(0.45f, 1f, 0.55f);
+        roof.range      = 46f;
+        roof.intensity  = 4f;
+        roof.shadows    = LightShadows.None;
+    }
+
+    // The floor as a MESH: a 64 x 64 grid over the slab (6.25
+    // metre cells) with a skirt down to -4 and a bottom. The cube
+    // it replaces has twenty four verts total and cannot dent at
+    // all; this one takes craters.
+    //
+    // THE HATCH: both faces skip the cells over the basement's
+    // stairwell, so the yard has a real hole in it that you walk
+    // down rather than a painted one. The bottom used to be
+    // tessellated at twelve squares a side - fifty metre cells -
+    // which nothing could cut finer than a whole fifty metre patch,
+    // so the stairwell would have had to be the size of a city
+    // block. Forty eight squares makes the bottom's cells exactly
+    // twice the top's, both land on the same coordinates, and the
+    // hole can be a sensible twelve by twenty five metres in BOTH
+    // faces. Still far under the size that made the collider cook
+    // complain, and the vertex count stays inside sixteen bits.
+    private const float FlatMapHatchX0 = 62.5f;
+    private const float FlatMapHatchX1 = 75f;
+    private const float FlatMapHatchZ0 = 62.5f;
+    private const float FlatMapHatchZ1 = 87.5f;
+
+    // True when a ground cell lies wholly inside the hatch, which is
+    // the only way it can: the hatch is cut to whole cells on both
+    // grids, so the test is an exact fit rather than an overlap.
+    private static bool FlatMapInHatch(float x0, float x1, float z0, float z1)
+    {
+        return x0 >= FlatMapHatchX0 && x1 <= FlatMapHatchX1
+                && z0 >= FlatMapHatchZ0 && z1 <= FlatMapHatchZ1;
+    }
+
+    private static Mesh FlatMapGroundMesh()
+    {
+        // 600 metres square now (was 400): the same 6.25 metre
+        // cells, so n grows with the half-extent and the beam keeps
+        // the vertex density it carves craters with. The extra two
+        // hundred metres of ground is what the Doom corner stands on.
+        const int   n     = 96;
+        const float half  = 300f;
+        const float depth = 4f;
+
+        List<Vector3> verts = new((n + 1) * (n + 1) + (n + 1) * 8 + 4);
+        List<Vector2> uvs   = new(verts.Capacity);
+        List<int>     tris  = new(n * n * 2 + n * 8 + 2);
+
+        for (int z = 0; z <= n; z++)
+        {
+            for (int x = 0; x <= n; x++)
+            {
+                float wx = -half + (x / (float)n) * half * 2f;
+                float wz = -half + (z / (float)n) * half * 2f;
+
+                verts.Add(new Vector3(wx, 0f, wz));
+                // 0..1: the MATERIAL carries the 40x tiling (same
+                // as the cube this replaces) - baking it in here
+                // would square to 1600 tiles.
+                uvs.Add(new Vector2((wx + half) / (half * 2f),
+                                    (wz + half) / (half * 2f)));
+            }
+        }
+
+        for (int z = 0; z < n; z++)
+        {
+            for (int x = 0; x < n; x++)
+            {
+                float cx0 = -half + (x / (float)n) * half * 2f;
+                float cx1 = -half + ((x + 1) / (float)n) * half * 2f;
+                float cz0 = -half + (z / (float)n) * half * 2f;
+                float cz1 = -half + ((z + 1) / (float)n) * half * 2f;
+
+                // No floor over the stairwell. The VERTICES stay in
+                // the grid, so the hole's rim is shared with the
+                // ground around it and the mesh never opens a crack
+                // when a crater catches the edge.
+                if (FlatMapInHatch(cx0, cx1, cz0, cz1))
+                    continue;
+
+                int i = z * (n + 1) + x;
+
+                tris.Add(i);
+                tris.Add(i + n + 1);
+                tris.Add(i + 1);
+
+                tris.Add(i + 1);
+                tris.Add(i + n + 1);
+                tris.Add(i + n + 2);
+            }
+        }
+
+        // Skirt: four strips from the top edge down to -depth.
+        // Verts duplicated so the sides shade flat against the top.
+        for (int e = 0; e < 4; e++)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 a  = FlatMapGroundEdge(e, i, n, half);
+                Vector3 b  = FlatMapGroundEdge(e, i + 1, n, half);
+                Vector3 ad = a + Vector3.down * depth;
+                Vector3 bd = b + Vector3.down * depth;
+
+                FlatMapFacet(verts, uvs, tris,
+                        a, new Vector2(i / (float)n, 1f),
+                        b, new Vector2((i + 1) / (float)n, 1f),
+                        bd, new Vector2((i + 1) / (float)n, 0f));
+
+                FlatMapFacet(verts, uvs, tris,
+                        a, new Vector2(i / (float)n, 1f),
+                        bd, new Vector2((i + 1) / (float)n, 0f),
+                        ad, new Vector2(i / (float)n, 0f));
+            }
+        }
+
+        // Bottom, tessellated: two 400 metre triangles made the
+        // collider cook warn about simulation stability - a grid
+        // keeps every edge under fifty metres, and at the slab's
+        // new 600 metres that is twelve squares a side. Forty eight
+        // squares instead: twelve and a half metre cells, aligned
+        // exactly onto every second top cell so the hatch cuts the
+        // same rectangle out of both faces, and still an order of
+        // magnitude finer than the two triangles that complained.
+        const int bn = 48;
+
+        for (int z = 0; z < bn; z++)
+        {
+            for (int x = 0; x < bn; x++)
+            {
+                float x0 = -half + (x / (float)bn) * half * 2f;
+                float x1 = -half + ((x + 1) / (float)bn) * half * 2f;
+                float z0 = -half + (z / (float)bn) * half * 2f;
+                float z1 = -half + ((z + 1) / (float)bn) * half * 2f;
+
+                // And no ceiling over it either. Leaving this face
+                // whole would put the world's underside six metres
+                // above the basement floor, cutting the stairwell
+                // off from the room it is meant to reach.
+                if (FlatMapInHatch(x0, x1, z0, z1))
+                    continue;
+
+                Vector3 d0 = new Vector3(x0, -depth, z0);
+                Vector3 d1 = new Vector3(x1, -depth, z0);
+                Vector3 d2 = new Vector3(x1, -depth, z1);
+                Vector3 d3 = new Vector3(x0, -depth, z1);
+
+                FlatMapFacet(verts, uvs, tris,
+                        d0, Vector2.zero, d1, Vector2.right, d2, Vector2.one);
+                FlatMapFacet(verts, uvs, tris,
+                        d0, Vector2.zero, d2, Vector2.one, d3, Vector2.left);
+            }
+        }
+
+        Mesh mesh = new Mesh();
+        mesh.name = "RIFTIX_FlatMapGround";
+        mesh.SetVertices(verts);
+        mesh.SetUVs(0, uvs);
+        mesh.SetTriangles(tris, 0);
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+
+        return mesh;
+    }
+
+    // One point of a ground edge, walking the slab border: south,
+    // east, north, west - each traversed so the strip's own facets
+    // can be flipped outward by FlatMapFacet.
+    private static Vector3 FlatMapGroundEdge(int edge, int i, int n, float half)
+    {
+        float t = -half + (i / (float)n) * half * 2f;
+
+        switch (edge)
+        {
+            case 0:  return new Vector3(t, 0f, -half);
+            case 1:  return new Vector3(half, 0f, t);
+            case 2:  return new Vector3(-t, 0f, half);
+            default: return new Vector3(-half, 0f, -t);
+        }
+    }
+
+    private static Mesh[] flatMapBoulderMeshes;
+
+    // A boulder: the mountain's facet language at rock scale -
+    // three variants generated so the field never repeats a
+    // silhouette, each one torn hard enough to read as stone
+    // rather than a lump.
+    private static Mesh[] FlatMapBoulderMeshes()
+    {
+        Mesh[] meshes = new Mesh[3];
+
+        for (int variant = 0; variant < meshes.Length; variant++)
+        {
+            const int   segments = 10;
+            const int   rings    = 6;
+            const float height   = 3.4f;
+            const float radius   = 4.6f;
+
+            float seed = variant * 17.31f;
+
+            Vector3[] grid   = new Vector3[rings * segments];
+            Vector2[] gridUv = new Vector2[rings * segments];
+
+            for (int r = 0; r < rings; r++)
+            {
+                float t     = r / (float)(rings - 1) * 0.9f;
+                float y     = Mathf.Pow(t, 1.15f) * height;
+                float ringR = radius * Mathf.Pow(1f - t, 1.2f);
+
+                for (int s = 0; s < segments; s++)
+                {
+                    float ang = s / (float)segments * Mathf.PI * 2f;
+                    float cx  = Mathf.Cos(ang);
+                    float cz  = Mathf.Sin(ang);
+
+                    float ridge = 0.55f + 0.85f * Mathf.PerlinNoise(
+                            cx * 2.4f + seed, cz * 2.4f + seed);
+
+                    float yj = y + (Mathf.PerlinNoise(cx * 3.1f + seed + 4f,
+                                                       cz * 3.1f + seed + 4f) - 0.5f)
+                                    * 1.4f * (t * (1f - t) * 4f);
+
+                    grid[r * segments + s] =
+                            new Vector3(cx * ringR * ridge, yj, cz * ringR * ridge);
+                    gridUv[r * segments + s] =
+                            new Vector2(s / (float)segments, t);
+                }
+            }
+
+            List<Vector3> verts = new();
+            List<Vector2> uvs   = new();
+            List<int>     tris  = new();
+
+            for (int r = 0; r < rings - 1; r++)
+            {
+                for (int s = 0; s < segments; s++)
+                {
+                    int s1 = (s + 1) % segments;
+
+                    FlatMapFacet(verts, uvs, tris,
+                            grid[r * segments + s], gridUv[r * segments + s],
+                            grid[r * segments + s1], gridUv[r * segments + s1],
+                            grid[(r + 1) * segments + s], gridUv[(r + 1) * segments + s]);
+
+                    FlatMapFacet(verts, uvs, tris,
+                            grid[r * segments + s1], gridUv[r * segments + s1],
+                            grid[(r + 1) * segments + s1], gridUv[(r + 1) * segments + s1],
+                            grid[(r + 1) * segments + s], gridUv[(r + 1) * segments + s]);
+                }
+            }
+
+            Vector3 apex   = new Vector3(0f, height, 0f);
+            Vector2 apexUv = new Vector2(0.5f, 1f);
+
+            for (int s = 0; s < segments; s++)
+            {
+                int s1 = (s + 1) % segments;
+
+                FlatMapFacet(verts, uvs, tris,
+                        grid[(rings - 1) * segments + s], gridUv[(rings - 1) * segments + s],
+                        grid[(rings - 1) * segments + s1], gridUv[(rings - 1) * segments + s1],
+                        apex, apexUv);
+            }
+
+            Mesh mesh = new Mesh();
+            mesh.name = "RIFTIX_FlatMapBoulder" + variant;
+            mesh.SetVertices(verts);
+            mesh.SetUVs(0, uvs);
+            mesh.SetTriangles(tris, 0);
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            meshes[variant] = mesh;
+        }
+
+        return meshes;
+    }
+
+    private static Texture2D flatMapHazardTex;
+
+    // Warning stripes: diagonal, worn - a fresh chevron pattern is
+    // as synthetic as a fresh sphere, so the paint is chipped by
+    // noise and the yellow is dirty.
+    private static Texture2D FlatMapHazardTexture()
+    {
+        if (flatMapHazardTex != null)
+            return flatMapHazardTex;
+
+        const int size = 128;
+        flatMapHazardTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        flatMapHazardTex.wrapMode = TextureWrapMode.Repeat;
+
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                bool yellow = ((x + y) % 32) < 16;
+
+                float chip = Mathf.PerlinNoise(x * 0.13f + 9f, y * 0.13f + 9f);
+                float v    = 0.55f + 0.45f * chip;
+
+                Color c = yellow
+                        ? new Color(0.85f, 0.66f, 0.08f) * v
+                        : new Color(0.09f, 0.09f, 0.09f) * v;
+
+                px[y * size + x] = new Color(c.r, c.g, c.b, 1f);
+            }
+        }
+
+        flatMapHazardTex.SetPixels(px);
+        flatMapHazardTex.Apply();
+
+        return flatMapHazardTex;
+    }
+
+    // ------------------------------------------------------------------
+    // The beam CARVES. Anywhere the shot lands on this map's own
+    // terrain - slab or mountain - the mesh is pushed into a bowl
+    // with a raised, noise-torn rim, permanently, and a hot glow
+    // settles into the crater and cools while a scorch stays
+    // behind. A clean dish would be as synthetic as a clean
+    // sphere: depth and rim both wander with vertex position, so
+    // no two hits read the same.
+    // ------------------------------------------------------------------
+    private static void FlatMapDent(Transform surface, Vector3 worldPoint, Vector3 normal)
+    {
+        if (flatMap == null || surface == null)
+            return;
+
+        MeshCollider col = surface.GetComponent<MeshCollider>();
+
+        if (col == null || col.sharedMesh == null)
+            return;
+
+        Mesh mesh = col.sharedMesh;
+
+        // Boxes (the building, the curbs) do not dent - only the
+        // two carved meshes do.
+        if (mesh != flatMapGroundMesh && mesh != flatMapMountainMesh)
+            return;
+
+        Vector3[] orig = mesh == flatMapGroundMesh
+ ? flatMapGroundOrig
+                                 : flatMapMountainOrig;
+
+        if (orig == null || orig.Length != mesh.vertexCount)
+            return;
+
+        Vector3 local  = surface.InverseTransformPoint(worldPoint);
+        Vector3 localN = surface.InverseTransformDirection(normal).normalized;
+
+        const float skin = -3.4f;
+
+        // A SECOND hit near an earlier one digs a proper HOLE
+        // instead of stacking two shallow bowls: wider radius,
+        // deeper push, a higher torn rim - and the mountain's cap
+        // opens from six metres to fourteen so two shots in the
+        // same place cut a cave into the cone. The floor keeps
+        // its six metre skin either way: the slab never opens.
+        bool repeat = false;
+
+        for (int h = 0; h < flatMapHits.Count; h++)
+        {
+            if ((flatMapHits[h] - worldPoint).sqrMagnitude < 56.25f)
+            {
+                repeat = true;
+                break;
+            }
+        }
+
+        float radius  = repeat ? 14.5f : 12.5f;
+        float depth   = repeat ? 5.4f  : 3.4f;
+        float rimUp   = repeat ? 1.7f  : 1.15f;
+        float maxOff  = mesh == flatMapGroundMesh ? 6f : (repeat ? 14f : 6f);
+        float maxSqr  = maxOff * maxOff;
+
+        Vector3[] verts = mesh.vertices;
+        bool moved = false;
+
+        for (int i = 0; i < verts.Length; i++)
+        {
+            Vector3 v = verts[i];
+            float d = Vector3.Distance(v, local);
+
+            if (d >= radius)
+                continue;
+
+            // Bowl: smoothstep falloff, depth torn by noise so the
+            // bottom is never a clean dish.
+            float t    = 1f - d / radius;
+            float fall = t * t * (3f - 2f * t);
+            float rag  = 0.65f + 0.7f * Mathf.PerlinNoise(
+                    v.x * 0.35f + 7.7f, (v.z + v.y * 1.7f) * 0.35f + 3.1f);
+
+            v -= localN * (depth * fall * rag);
+
+            // Rim: raised ring just outside the bowl, torn the
+            // same way - peaks near 0.84 r, closes exactly at r.
+            if (d > radius * 0.68f)
+            {
+                float rt    = Mathf.Clamp01((d - radius * 0.68f) / (radius * 0.32f));
+                float bump  = Mathf.Sin(rt * Mathf.PI);
+                float ragR  = 0.6f + 0.8f * Mathf.PerlinNoise(
+                        v.x * 0.5f + 21.3f, v.z * 0.5f + 13.9f);
+
+                v += localN * (rimUp * bump * ragR);
+            }
+
+            // The slab keeps a skin: never let the bowl reach its
+            // own bottom face.
+            if (mesh == flatMapGroundMesh && v.y < skin)
+                v.y = skin;
+
+            // And nobody's shot accumulates past the cap from the
+            // pristine shape, hit after hit - six metres, or
+            // fourteen for the repeat hit that cuts the hole.
+            Vector3 off = v - orig[i];
+
+            if (off.sqrMagnitude > maxSqr)
+                v = orig[i] + off.normalized * maxOff;
+
+            verts[i] = v;
+            moved = true;
+        }
+
+        if (moved)
+        {
+            mesh.vertices = verts;
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+
+            // Unity only re-cooks a collider when the mesh is
+            // REASSIGNED - without this the crater would render
+            // but the floor you walk on stays the old shape.
+            col.sharedMesh = null;
+            col.sharedMesh = mesh;
+
+            // Remember where this shot landed: the next one close
+            // enough is the one that opens the hole.
+            flatMapHits.Add(worldPoint);
+
+            while (flatMapHits.Count > 24)
+                flatMapHits.RemoveAt(0);
+        }
+
+        FlatMapCraterFX(worldPoint, normal);
+    }
+
+    private static void FlatMapCraterFX(Vector3 worldPoint, Vector3 normal)
+    {
+        if (flatMap == null)
+            return;
+
+        // Scorch: dark, torn, capped - the burn mark that
+        // outlives the glow. Hovers a third of a metre under the
+        // original surface, which puts it inside every bowl the
+        // dent can make: never buried, never floating free.
+        GameObject scorch = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(scorch.GetComponent<Collider>());
+        scorch.name = "RIFTIX_FlatMapScorch";
+        scorch.transform.SetParent(flatMap.transform, false);
+        scorch.transform.position = worldPoint - normal * 0.3f;
+        scorch.transform.rotation =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+        scorch.transform.localScale = new Vector3(16f, 16f, 1f);
+
+        Material scorchMat = FinaleTransparentMaterial(
+                new Color(0.04f, 0.06f, 0.04f, 0.6f));
+
+        if (scorchMat != null)
+        {
+            scorchMat.mainTexture = Bfg10kSplatterTexture();
+
+            if (scorchMat.HasProperty("_Cull"))
+                scorchMat.SetInt("_Cull", (int)UnityEngine.Rendering.CullMode.Off);
+
+            SetFxMaterial(scorch.GetComponent<Renderer>(), scorchMat);
+
+            flatMapScorches.Add(scorch);
+
+            while (flatMapScorches.Count > 16)
+            {
+                GameObject oldest = flatMapScorches[0];
+                flatMapScorches.RemoveAt(0);
+
+                if (oldest != null)
+                    Object.Destroy(oldest);
+            }
+        }
+        else
+        {
+            Object.Destroy(scorch);
+        }
+
+        // The fracture web: wider than the burn, laid just under
+        // the original surface so it sits ON the flat ground
+        // outside the bowl and lines the inside of it. A hit that
+        // only darkens reads as paint; cracks read as rock
+        // failing.
+        GameObject crack = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(crack.GetComponent<Collider>());
+        crack.name = "RIFTIX_FlatMapCrack";
+        crack.transform.SetParent(flatMap.transform, false);
+        crack.transform.position = worldPoint + normal * 0.06f;
+        crack.transform.rotation =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+        crack.transform.localScale = new Vector3(26f, 26f, 1f);
+
+        Material crackMat = FinaleTransparentMaterial(
+                new Color(0.02f, 0.02f, 0.03f, 0.9f));
+
+        if (crackMat != null)
+        {
+            crackMat.mainTexture = FlatMapCrackTexture();
+
+            if (crackMat.HasProperty("_Cull"))
+                crackMat.SetInt("_Cull", (int)UnityEngine.Rendering.CullMode.Off);
+
+            SetFxMaterial(crack.GetComponent<Renderer>(), crackMat);
+
+            flatMapScorches.Add(crack);
+
+            while (flatMapScorches.Count > 16)
+            {
+                GameObject oldest = flatMapScorches[0];
+                flatMapScorches.RemoveAt(0);
+
+                if (oldest != null)
+                    Object.Destroy(oldest);
+            }
+        }
+        else
+        {
+            Object.Destroy(crack);
+        }
+
+        // The hot core: a tight white-green heart inside the
+        // wider glow - two clocks, two lives, so the crater has
+        // structure as it cools instead of one flat wash.
+        SpawnFlatMapCraterCore(worldPoint, normal);
+
+        // And the air over it SHIMERS: three thin sheets lifting and
+        // sliding off the bowl on their own lazy clocks. Real refraction
+        // would need a grab pass we cannot author at runtime, so this
+        // is the honest stand-in - faint, moving, and gone when the
+        // heat is. It is the detail that makes the crater feel HOT
+        // rather than merely coloured.
+        SpawnFlatMapCraterHeat(worldPoint, normal);
+
+        // And the crater VENTS: embers lifting out of the bowl and
+        // a slow grey smoke that outlives them, so a fresh hit is
+        // still visibly hot twenty seconds after the beam has gone.
+        FlatMapEmberPlume(worldPoint, normal);
+
+        // The shock of the hit travelling OUT across the slab: one
+        // flat ring hugging the ground, launched along the surface
+        // normal so it crawls the floor instead of standing up in
+        // the air. Blobs 0 - a ground ring is a single quad - and it
+        // is born on the crater, so every dent rings out from its own
+        // centre.
+        CoroutineManager.Instance.StartCoroutine(
+                Bfg10kShockwave(worldPoint + normal * 0.35f, normal,
+                        46f, 1.2f, new Color(0.55f, 1f, 0.6f, 0.75f), 0));
+
+        // Grit thrown sideways off the rim, low and fast, so the ring
+        // has something solid to chase across the floor.
+        BfgParticleCloud(worldPoint + normal * 0.5f, 34,
+                new Color(0.66f, 0.67f, 0.68f, 0.85f),
+                new ParticleSystem.MinMaxCurve(6f, 17f),
+                new ParticleSystem.MinMaxCurve(0.2f, 0.7f),
+                1.4f, 1.1f, false);
+
+        // The hot core: additive, sitting just ABOVE the scorch
+        // (a glow buried under the burn mark is a glow nobody
+        // sees), over the bowl - cools over eighteen seconds of
+        // flicker and wander.
+        GameObject glow = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(glow.GetComponent<Collider>());
+        glow.name = "RIFTIX_FlatMapCrater";
+        glow.transform.SetParent(flatMap.transform, false);
+        glow.transform.position = worldPoint + normal * 0.25f;
+
+        Quaternion glowFace =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+
+        glow.transform.rotation = glowFace;
+        glow.transform.localScale = new Vector3(12f, 12f, 1f);
+
+        Material glowMat = FinaleTransparentMaterial(
+                new Color(0.35f, 1f, 0.4f, 0.95f), true);
+
+        if (glowMat != null)
+        {
+            glowMat.mainTexture = Bfg10kSplatterTexture();
+            SetFxMaterial(glow.GetComponent<Renderer>(), glowMat);
+
+            CoroutineManager.Instance.StartCoroutine(
+                    FlatMapCraterCool(glow, glowMat, glowFace,
+                            glow.transform.localScale,
+                            new Color(0.35f, 1f, 0.4f), 18f));
+        }
+        else
+        {
+            Object.Destroy(glow);
+        }
+
+        // Rim debris: chips of the surface flung out of the bowl,
+        // dropped onto the freshly re-cooked collider so every one
+        // sits on the REAL shape - bowl, rim, or an older crater
+        // underneath. They stay as scree: the yard keeps the
+        // history of the fight.
+        if (flatMapChipMesh == null)
+            FlatMapChipMesh();
+
+        if (flatMapRockMat != null && flatMapChipMesh != null)
+        {
+            Vector3 tang = Vector3.Cross(normal, Vector3.up);
+
+            if (tang.sqrMagnitude < 0.01f)
+                tang = Vector3.Cross(normal, Vector3.right);
+
+            tang.Normalize();
+
+            Vector3 bit = Vector3.Cross(normal, tang);
+
+            for (int i = 0; i < 6; i++)
+            {
+                float ang  = Random.value * Mathf.PI * 2f;
+                float dist = Random.Range(4f, 12f);
+
+                Vector3 from = worldPoint
+                        + (tang * Mathf.Cos(ang) + bit * Mathf.Sin(ang)) * dist
+                        + normal * 6f;
+
+                if (!Physics.Raycast(from, -normal, out RaycastHit hit, 14f) ||
+                    hit.collider == null ||
+                    !hit.transform.IsChildOf(flatMap.transform))
+                    continue;
+
+                GameObject chip = new GameObject("RIFTIX_FlatMapChip");
+                chip.transform.SetParent(flatMap.transform, false);
+                chip.transform.position = hit.point - normal * 0.06f;
+                chip.transform.rotation = Quaternion.Euler(
+                        Random.Range(0f, 360f), Random.Range(0f, 360f),
+                        Random.Range(0f, 360f));
+                chip.transform.localScale =
+                        Vector3.one * Random.Range(0.4f, 1.3f);
+
+                chip.AddComponent<MeshFilter>().sharedMesh = flatMapChipMesh;
+
+                Renderer chipRenderer = chip.AddComponent<MeshRenderer>();
+
+                if (chipRenderer != null)
+                    SetFxMaterial(chipRenderer, flatMapRockMat);
+
+                flatMapDebris.Add(chip);
+
+                while (flatMapDebris.Count > 40)
+                {
+                    GameObject oldest = flatMapDebris[0];
+                    flatMapDebris.RemoveAt(0);
+
+                    if (oldest != null)
+                        Object.Destroy(oldest);
+                }
+            }
+        }
+    }
+
+    // The crater's white-hot heart: a small additive core that
+    // lives shorter than the glow around it, so every impact
+    // flashes bright and settles into coals instead of fading as
+    // one even wash.
+    private static void SpawnFlatMapCraterCore(Vector3 worldPoint,
+            Vector3 normal)
+    {
+        if (flatMap == null)
+            return;
+
+        GameObject core = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(core.GetComponent<Collider>());
+        core.name = "RIFTIX_FlatMapCore";
+        core.transform.SetParent(flatMap.transform, false);
+        core.transform.position = worldPoint + normal * 0.32f;
+
+        Quaternion face =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+
+        core.transform.rotation = face;
+        core.transform.localScale = new Vector3(5.5f, 5.5f, 1f);
+
+        Material mat = FinaleTransparentMaterial(
+                new Color(0.8f, 1f, 0.75f, 1f), true);
+
+        if (mat != null)
+        {
+            mat.mainTexture = Bfg10kSplatterTexture();
+            SetFxMaterial(core.GetComponent<Renderer>(), mat);
+
+            CoroutineManager.Instance.StartCoroutine(
+                    FlatMapCraterCool(core, mat, face,
+                            core.transform.localScale,
+                            new Color(0.8f, 1f, 0.75f), 7f));
+        }
+        else
+        {
+            Object.Destroy(core);
+        }
+    }
+
+    // The crater glow cooling: multi-frequency flicker, two-clock
+    // stretch, a slow turn - coals that never sit still - then it
+    // is gone and only the scorch remains. If the map is closed
+    // first, the glow dies with it and the loop simply ends.
+    // Tint and life are parameters: the wide glow cools over
+    // eighteen seconds, the hot core over seven.
+    private static IEnumerator FlatMapCraterCool(GameObject glow, Material mat,
+            Quaternion face, Vector3 baseScale, Color tint, float life)
+    {
+        float born = Time.time;
+
+        while (glow != null && mat != null && (Time.time - born) < life)
+        {
+            float age  = Time.time - born;
+            float fade = 1f - age / life;
+
+            float fl = 0.70f
+                    + 0.18f * Mathf.Sin(age * 9.3f)
+                    + 0.10f * Mathf.Sin(age * 23.7f + 1.4f)
+                    + 0.14f * (Mathf.PerlinNoise(age * 2.7f, 4.9f) - 0.5f);
+
+            mat.color = new Color(tint.r, tint.g, tint.b,
+                    Mathf.Clamp01(0.95f * fade * fl));
+
+            float w1 = 1f + 0.22f * (Mathf.PerlinNoise(age * 3.3f, 17.2f) - 0.5f);
+            float w2 = 1f + 0.22f * (Mathf.PerlinNoise(age * 2.9f, 41.6f) - 0.5f);
+
+            glow.transform.localScale = new Vector3(
+                    baseScale.x * w1 * (0.9f + 0.25f * (1f - fade)),
+                    baseScale.y * w2 * (0.9f + 0.25f * (1f - fade)), 1f);
+            glow.transform.rotation =
+                    face * Quaternion.Euler(0f, 0f, age * 26f);
+
+            yield return null;
+        }
+
+        if (glow != null)
+            Object.Destroy(glow);
+    }
+
+    // The air above a fresh hole: three thin sheets standing in the
+    // rising heat, wobbling on Perlin so they never repeat, lifting
+    // and thinning out over about nine seconds. Kept faint on
+    // purpose - heat haze you can barely see is what sells heat haze
+    // you can definitely feel. Self-contained: one material, one
+    // parent, all torn down when the loop ends or the map closes.
+    private static void SpawnFlatMapCraterHeat(Vector3 worldPoint,
+            Vector3 normal)
+    {
+        if (flatMap == null)
+            return;
+
+        Material heatMat = FinaleTransparentMaterial(
+                new Color(1f, 0.78f, 0.5f, 0.16f), true);
+
+        if (heatMat == null)
+            return;
+
+        heatMat.mainTexture = Bfg10kGlowTexture();
+
+        GameObject group = new GameObject("RIFTIX_FlatMapHeat");
+        group.transform.SetParent(flatMap.transform, false);
+        group.transform.position = worldPoint + normal * 1.2f;
+
+        // Stand the sheets up out of the bowl regardless of which
+        // way the surface faces - the heat always rises WORLD-up,
+        // not along the crater's own normal.
+        Vector3 up = Vector3.up;
+
+        if (Mathf.Abs(Vector3.Dot(normal, up)) > 0.92f)
+            up = flatMap.transform.forward;
+
+        for (int i = 0; i < 3; i++)
+        {
+            GameObject sheet = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(sheet.GetComponent<Collider>());
+            sheet.name = "wisp" + i;
+            sheet.transform.SetParent(group.transform, false);
+            sheet.transform.localPosition =
+                    new Vector3(Random.Range(-4f, 4f), i * 3.4f,
+                                Random.Range(-4f, 4f));
+            sheet.transform.localScale = new Vector3(
+                    Random.Range(11f, 18f), Random.Range(9f, 15f), 1f);
+
+            Renderer sheetRenderer = sheet.GetComponent<Renderer>();
+
+            if (sheetRenderer != null)
+            {
+                // One material across three sheets is safe: they are
+                // all children of the group and all die with it in
+                // the same frame.
+                sheetRenderer.sharedMaterial = heatMat;
+            }
+        }
+
+        CoroutineManager.Instance.StartCoroutine(
+                FlatMapCraterHeatRise(group, heatMat, up));
+    }
+
+    private static IEnumerator FlatMapCraterHeatRise(GameObject group,
+            Material mat, Vector3 up)
+    {
+        if (group == null || mat == null)
+            yield break;
+
+        // Face each wisp at the eye about the world-up axis every
+        // frame: a vertical sheet seen from any side is still a
+        // vertical sheet, so there is nothing to tilt. Lateral sway
+        // is computed ABSOLUTELY from the build position - reading
+        // the position back and re-adding a nudge each frame is a
+        // random walk, and a random walk eventually walks the wisps
+        // out of their own crater.
+        Vector3[] home = new Vector3[group.transform.childCount];
+
+        for (int i = 0; i < home.Length; i++)
+            home[i] = group.transform.GetChild(i).localPosition;
+
+        float born = Time.time;
+        const float life = 9f;
+
+        while (group != null && (Time.time - born) < life && flatMap != null)
+        {
+            float age  = Time.time - born;
+            float fade = 1f - age / life;
+
+            mat.color = new Color(1f, 0.78f, 0.5f,
+                    Mathf.Clamp01(0.16f * fade * (0.55f + 0.45f
+                            * Mathf.Sin(age * 2.1f))));
+
+            Vector3 eye = Bfg10kEyeApprox();
+
+            for (int i = 0; i < group.transform.childCount; i++)
+            {
+                Transform wisp = group.transform.GetChild(i);
+                Vector3   h    = i < home.Length ? home[i] : Vector3.zero;
+
+                // Lift as it ages - heat does not sit in the hole.
+                wisp.localPosition = new Vector3(
+                        h.x + (Mathf.PerlinNoise(age * 0.7f, i * 9.1f) - 0.5f)
+                              * 3.2f,
+                        h.y + age * 1.9f,
+                        h.z + (Mathf.PerlinNoise(age * 0.63f, i * 4.7f) - 0.5f)
+                              * 3.2f);
+
+                Vector3 here = wisp.position;
+                Vector3 toEye = eye - here;
+                Vector3 side  = Vector3.Cross(up, toEye);
+
+                if (side.sqrMagnitude < 0.0001f)
+                    side = Vector3.Cross(up, Vector3.forward);
+
+                wisp.rotation = Quaternion.LookRotation(side.normalized, up);
+            }
+
+            yield return null;
+        }
+
+        if (group != null)
+            Object.Destroy(group);
+
+        if (mat != null)
+            Object.Destroy(mat);
+    }
+
+    // Every landing gets a burst: a white-hot flash torn into the
+    // surface's face, one shockwave ring slapping outward across
+    // it, and a single hard beat of light - under a second, all of
+    // it self-destroying. Sized by the caller: full size on a wall
+    // metres away, three and a half times that on a world hanging
+    // six hundred metres out, so the same event reads at both
+    // distances instead of being a spark nobody sees from the yard.
+    private static IEnumerator Bfg10kImpactBurst(Vector3 point,
+            Vector3 normal, float size)
+    {
+        GameObject burst = new("RIFTIX_Bfg10kImpact");
+        burst.transform.position = point + normal * (0.4f * size);
+
+        // Flash: additive splatter, swells fast, dies on a curve.
+        GameObject flash = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(flash.GetComponent<Collider>());
+        flash.transform.SetParent(burst.transform, false);
+        flash.transform.rotation =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+        flash.transform.localScale =
+                new Vector3(6f * size, 6f * size, 1f);
+
+        Material flashMat = FinaleTransparentMaterial(
+                new Color(0.85f, 1f, 0.8f, 1f), true);
+
+        if (flashMat != null)
+        {
+            flashMat.mainTexture = Bfg10kSplatterTexture();
+            SetFxMaterial(flash.GetComponent<Renderer>(), flashMat);
+        }
+        else
+        {
+            Object.Destroy(flash);
+            flash = null;
+        }
+
+        // Ring: the torn shockwave - the same cylinder disc the
+        // muzzle pair uses, this one lying flat on the face it
+        // landed on and racing outward across it.
+        GameObject ring = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        Object.Destroy(ring.GetComponent<Collider>());
+        ring.transform.SetParent(burst.transform, false);
+        ring.transform.position = point + normal * (0.7f * size);
+        ring.transform.rotation =
+                Quaternion.FromToRotation(Vector3.up, normal);
+        ring.transform.localScale =
+                new Vector3(4f * size, 0.5f * size, 4f * size);
+
+        Material ringMat = FinaleTransparentMaterial(
+                new Color(0.7f, 1f, 0.75f, 0.6f), true);
+
+        if (ringMat != null)
+        {
+            ringMat.mainTexture = Bfg10kRingTexture();
+            SetFxMaterial(ring.GetComponent<Renderer>(), ringMat);
+        }
+        else
+        {
+            Object.Destroy(ring);
+            ring = null;
+        }
+
+        // One beat of light: rims the geometry it hit for an
+        // instant without parking a lamp in the scene - dies with
+        // the burst either way.
+        GameObject lamp = new("lamp");
+        lamp.transform.SetParent(burst.transform, false);
+        lamp.transform.position = point + normal * (6f * size);
+
+        Light beat = lamp.AddComponent<Light>();
+        beat.type      = LightType.Point;
+        beat.color     = new Color(0.75f, 1f, 0.75f);
+        beat.range     = 55f * size;
+        beat.intensity = 7f;
+
+        // Registered with the beam sweep: if this coroutine is
+        // killed outright (a scene change mid-flight), the orphan
+        // net still takes the whole burst down within four seconds.
+        TrackBfg10kFx(burst);
+
+        const float life = 0.8f;
+        float born = Time.time;
+
+        while (burst != null && (Time.time - born) < life)
+        {
+            float t    = (Time.time - born) / life;
+            float ease = Mathf.Sqrt(t);
+
+            if (flash != null)
+            {
+                float span = 6f * size * (1f + 2.4f * ease);
+                flash.transform.localScale = new Vector3(span, span, 1f);
+
+                if (flashMat != null)
+                    flashMat.color = new Color(0.85f, 1f, 0.8f,
+                            Mathf.Clamp01((1f - t) * (1f - t) * 1.6f));
+            }
+
+            if (ring != null)
+            {
+                float span = Mathf.Lerp(4f, 46f, ease) * size;
+                ring.transform.localScale =
+                        new Vector3(span, 0.5f * size, span);
+
+                if (ringMat != null)
+                    ringMat.color = new Color(0.7f, 1f, 0.75f,
+                            0.6f * (1f - t) * (1f - t));
+            }
+
+            if (beat != null)
+                beat.intensity = 7f * (1f - t) * (1f - t);
+
+            yield return null;
+        }
+
+        if (flashMat != null)
+            Object.Destroy(flashMat);
+
+        if (ringMat != null)
+            Object.Destroy(ringMat);
+
+        if (burst != null)
+        {
+            bfg10kBeams.Remove(burst);
+            bfg10kFxBorn.Remove(burst);
+            Object.Destroy(burst);
+        }
+    }
+
+    // The planets get their OWN landing impact. The shared burst
+    // scaled three and a half times still reads as a spark from
+    // six hundred metres below, and a WORLD being hit deserves a
+    // signature: a white-hot core born first and gone first, twin
+    // torn shockwaves racing across the face a beat apart, a soft
+    // corona blooming over the wound, a jet of grit climbing at
+    // the sky, and a lamp wide enough to rim the shards the
+    // crater throws. The faces themselves are unlit - what they
+    // show is carried by the additive geometry, exactly as the
+    // crater's glow does. Sized for the shooter standing on the
+    // ground looking up: the crater is a dot until the light
+    // moves over it.
+    private static IEnumerator Bfg10kPlanetImpact(Vector3 point,
+            Vector3 normal)
+    {
+        GameObject burst = new("RIFTIX_Bfg10kPlanetImpact");
+        burst.transform.position = point + normal * 1.6f;
+
+        // White core: the flash inside the flash - born first,
+        // gone first, so the green shared burst reads as its
+        // afterglow instead of fighting it for the frame.
+        GameObject core = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(core.GetComponent<Collider>());
+        core.transform.SetParent(burst.transform, false);
+        core.transform.position   = point + normal * 5f;
+        core.transform.rotation   =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, 17f);
+        core.transform.localScale = new Vector3(26f, 26f, 1f);
+
+        Material coreMat = FinaleTransparentMaterial(
+                new Color(1f, 1f, 0.97f, 1f), true);
+
+        if (coreMat != null)
+        {
+            coreMat.mainTexture = Bfg10kSplatterTexture();
+            SetFxMaterial(core.GetComponent<Renderer>(), coreMat);
+        }
+        else
+        {
+            Object.Destroy(core);
+            core = null;
+        }
+
+        // Twin torn rings - the same cylinder disc the muzzle
+        // pair uses, lying on the face and racing outward, the
+        // second born a beat behind the first so the wavefront
+        // reads as two knocks instead of one. Held five metres
+        // off the skin: the crater's torn lip lifts almost four,
+        // and a ring buried in its own terrain stops reading as
+        // a wave the moment it crosses the rim.
+        GameObject ringA = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        Object.Destroy(ringA.GetComponent<Collider>());
+        ringA.transform.SetParent(burst.transform, false);
+        ringA.transform.position = point + normal * 5.5f;
+        ringA.transform.rotation =
+                Quaternion.FromToRotation(Vector3.up, normal);
+        ringA.transform.localScale = new Vector3(12f, 0.6f, 12f);
+
+        Material ringAMat = FinaleTransparentMaterial(
+                new Color(0.8f, 1f, 0.85f, 0.75f), true);
+
+        if (ringAMat != null)
+        {
+            ringAMat.mainTexture = Bfg10kRingTexture();
+            SetFxMaterial(ringA.GetComponent<Renderer>(), ringAMat);
+        }
+        else
+        {
+            Object.Destroy(ringA);
+            ringA = null;
+        }
+
+        GameObject ringB = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        Object.Destroy(ringB.GetComponent<Collider>());
+        ringB.transform.SetParent(burst.transform, false);
+        ringB.transform.position = point + normal * 5f;
+        ringB.transform.rotation =
+                Quaternion.FromToRotation(Vector3.up, normal);
+        // Born at zero: it does not exist until its beat arrives.
+        ringB.transform.localScale = Vector3.zero;
+
+        Material ringBMat = FinaleTransparentMaterial(
+                new Color(0.65f, 1f, 0.7f, 0.6f), true);
+
+        if (ringBMat != null)
+        {
+            ringBMat.mainTexture = Bfg10kRingTexture();
+            SetFxMaterial(ringB.GetComponent<Renderer>(), ringBMat);
+        }
+        else
+        {
+            Object.Destroy(ringB);
+            ringB = null;
+        }
+
+        // Corona: the soft bloom over the wound - heat, not
+        // geometry, the light the crater throws before it cools
+        // into the eighteen-second glow that stays behind.
+        GameObject corona = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        Object.Destroy(corona.GetComponent<Collider>());
+        corona.transform.SetParent(burst.transform, false);
+        corona.transform.position = point + normal * 6f;
+        corona.transform.rotation =
+                Quaternion.LookRotation(normal) *
+                Quaternion.Euler(0f, 0f, 63f);
+        corona.transform.localScale = new Vector3(70f, 70f, 1f);
+
+        Material coronaMat = FinaleTransparentMaterial(
+                new Color(0.55f, 1f, 0.5f, 0.9f), true);
+
+        if (coronaMat != null)
+        {
+            coronaMat.mainTexture = Bfg10kSplatterTexture();
+            SetFxMaterial(corona.GetComponent<Renderer>(), coronaMat);
+        }
+        else
+        {
+            Object.Destroy(corona);
+            corona = null;
+        }
+
+        // The lamp: one beat of light over the strike. The planet
+        // face is unlit and does not take it - the flying shards
+        // do (the one lit material up there), and so does anything
+        // else lit that happens to stand in range.
+        GameObject lamp = new("lamp");
+        lamp.transform.SetParent(burst.transform, false);
+        lamp.transform.position = point + normal * 40f;
+
+        Light beat = lamp.AddComponent<Light>();
+        beat.type      = LightType.Point;
+        beat.color     = new Color(0.8f, 1f, 0.75f);
+        beat.range     = 520f;
+        beat.intensity = 20f;
+        beat.shadows   = LightShadows.None;
+
+        // The climb: white-hot grit jetting off the face along
+        // the normal - the one piece of the hit that points at
+        // the sky instead of blooming outward.
+        BfgParticleCloud(point + normal * 3f, 46,
+                new Color(0.95f, 1f, 0.9f, 0.95f),
+                new ParticleSystem.MinMaxCurve(24f, 58f),
+                new ParticleSystem.MinMaxCurve(1.2f, 4f),
+                1.9f, 0.12f, false, normal);
+
+        TrackBfg10kFx(burst);
+
+        const float life = 2.4f;
+        float born = Time.time;
+
+        while (burst != null && (Time.time - born) < life)
+        {
+            float t = (Time.time - born) / life;
+
+            if (core != null)
+            {
+                float ct = t / 0.5f;
+
+                if (ct >= 1f)
+                {
+                    Object.Destroy(core);
+                    core = null;
+                }
+                else
+                {
+                    float span = 26f * (1f + 3.2f * Mathf.Sqrt(ct));
+                    core.transform.localScale =
+                            new Vector3(span, span, 1f);
+
+                    if (coreMat != null)
+                        coreMat.color = new Color(1f, 1f, 0.97f,
+                                Mathf.Clamp01((1f - ct) * (1f - ct) * 1.7f));
+                }
+            }
+
+            // Ring A races twelve metres to a hundred and seventy
+            // across the face over three fifths of the life.
+            if (ringA != null)
+            {
+                float ra = t / 0.6f;
+
+                if (ra >= 1f)
+                {
+                    Object.Destroy(ringA);
+                    ringA = null;
+                }
+                else
+                {
+                    float span = Mathf.Lerp(12f, 170f, Mathf.Sqrt(ra));
+                    ringA.transform.localScale =
+                            new Vector3(span, 0.6f, span);
+
+                    if (ringAMat != null)
+                        ringAMat.color = new Color(0.8f, 1f, 0.85f,
+                                0.75f * (1f - ra) * (1f - ra));
+                }
+            }
+
+            // Ring B: born a beat later, dies a beat later.
+            if (ringB != null)
+            {
+                float rb = (t - 0.22f) / 0.55f;
+
+                if (rb >= 1f)
+                {
+                    Object.Destroy(ringB);
+                    ringB = null;
+                }
+                else if (rb > 0f)
+                {
+                    float span = Mathf.Lerp(8f, 110f, Mathf.Sqrt(rb));
+                    ringB.transform.localScale =
+                            new Vector3(span, 0.5f, span);
+
+                    if (ringBMat != null)
+                        ringBMat.color = new Color(0.65f, 1f, 0.7f,
+                                0.6f * (1f - rb) * (1f - rb));
+                }
+            }
+
+            if (corona != null)
+            {
+                float span = Mathf.Lerp(70f, 150f, Mathf.Sqrt(t));
+                corona.transform.localScale =
+                        new Vector3(span, span, 1f);
+
+                if (coronaMat != null)
+                    coronaMat.color = new Color(0.55f, 1f, 0.5f,
+                            0.9f * Mathf.Pow(1f - t, 1.5f));
+            }
+
+            if (beat != null)
+                beat.intensity = 20f * (1f - t) * (1f - t);
+
+            yield return null;
+        }
+
+        if (coreMat != null)
+            Object.Destroy(coreMat);
+
+        if (ringAMat != null)
+            Object.Destroy(ringAMat);
+
+        if (ringBMat != null)
+            Object.Destroy(ringBMat);
+
+        if (coronaMat != null)
+            Object.Destroy(coronaMat);
+
+        if (burst != null)
+        {
+            bfg10kBeams.Remove(burst);
+            bfg10kFxBorn.Remove(burst);
+            Object.Destroy(burst);
+        }
+    }
+
+    // The worlds are hittable, and they KEEP the hit: the sphere's
+    // own vertices are pushed inward around the strike - a bowl
+    // with a torn lip lifted just outside it - normals rebuilt so
+    // the moonlight reads the hole, the collider re-cooked from
+    // the same mesh so the next shot meets the bowl instead of the
+    // old skin floating in front of it. First strike takes a big
+    // bite (fifty-eight metres across, twenty-four deep); later
+    // ones carve into what is already broken. The mark outlives
+    // the shot: dark torn scorch, a glow that cools over eighteen
+    // seconds of flicker, dust and shards thrown off the surface.
+    // Sized to be read from six hundred metres below, because
+    // that is where the shooter is standing.
+    private static readonly Dictionary<int, int> bfg10kPlanetHits = new();
+
+    private static void Bfg10kPlanetCrater(Transform planet,
+            Vector3 point, Vector3 normal)
+    {
+        if (planet == null)
+            return;
+
+        int id = planet.GetInstanceID();
+        bfg10kPlanetHits.TryGetValue(id, out int hits);
+        hits++;
+        bfg10kPlanetHits[id] = hits;
+
+        float radius = hits == 1 ? 58f : 32f;
+        float depth  = hits == 1 ? 24f : 13f;
+
+        // ---- the deform: every vertex within reach of the strike
+        // moves, the rest of the world does not notice.
+        MeshFilter filter = planet.GetComponent<MeshFilter>();
+        Mesh       mesh   = filter != null ? filter.sharedMesh : null;
+
+        if (mesh != null)
+        {
+            Vector3[] verts  = mesh.vertices;
+            Vector3   centre = planet.position;
+            bool      moved  = false;
+
+            for (int i = 0; i < verts.Length; i++)
+            {
+                Vector3 world = planet.TransformPoint(verts[i]);
+                float    d    = Vector3.Distance(world, point);
+
+                if (d >= radius)
+                    continue;
+
+                // Bowl: quadratic falloff, deepest at the strike.
+                // Lip: the outer fifth lifts instead - the torn rim
+                // is what makes the hole read as CARVED rather
+                // than painted on.
+                float bowl = 1f - d / radius;
+                float rim  = Mathf.Clamp01(
+                        (d - radius * 0.70f) / (radius * 0.30f));
+                float push = depth * bowl * bowl
+                           - depth * 0.16f * rim * rim;
+
+                Vector3 inward = (centre - world).normalized;
+
+                // InverseTransformVector, not Direction: push is
+                // in WORLD metres, but these vertices live in the
+                // planet's local space where one unit is a hundred
+                // and seventy - Direction would drop a twenty-four
+                // metre bowl in as twenty-four LOCAL units and
+                // throw the rim four kilometres out of the sky.
+                verts[i] += planet.InverseTransformVector(inward * push);
+                moved = true;
+            }
+
+            if (moved)
+            {
+                mesh.vertices = verts;
+                mesh.RecalculateNormals();
+                mesh.RecalculateBounds();
+
+                MeshCollider hitbox = planet.GetComponent<MeshCollider>();
+
+                if (hitbox != null)
+                {
+                    // Re-feed: a static MeshCollider does not track
+                    // vertex edits, so it is dropped and recooked
+                    // from the dented mesh - six hundred triangles,
+                    // a millisecond or two at most.
+                    hitbox.sharedMesh = null;
+                    hitbox.sharedMesh = mesh;
+                }
+            }
+        }
+
+        // ---- the mark that stays, parented to the root so it
+        // dies with the map like everything else here.
+        if (flatMap != null)
+        {
+            Quaternion face =
+                    Quaternion.LookRotation(normal) *
+                    Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+
+            GameObject scorch = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(scorch.GetComponent<Collider>());
+            scorch.name = "RIFTIX_FlatMapPlanetScorch";
+            scorch.transform.SetParent(flatMap.transform, false);
+            scorch.transform.position = point + normal * 1.6f;
+            scorch.transform.rotation = face;
+            scorch.transform.localScale =
+                    new Vector3(radius * 2.4f, radius * 2.4f, 1f);
+
+            Material scorchMat = FinaleTransparentMaterial(
+                    new Color(0.05f, 0.045f, 0.04f, 0.88f));
+
+            if (scorchMat != null)
+            {
+                scorchMat.mainTexture = Bfg10kSplatterTexture();
+                SetFxMaterial(scorch.GetComponent<Renderer>(), scorchMat);
+            }
+            else
+            {
+                Object.Destroy(scorch);
+            }
+
+            // The glow: white-hot for a beat, then the same
+            // eighteen-second cooling the ground craters get, and
+            // after it only the burn remains.
+            GameObject glow = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            Object.Destroy(glow.GetComponent<Collider>());
+            glow.name = "RIFTIX_FlatMapPlanetGlow";
+            glow.transform.SetParent(flatMap.transform, false);
+            glow.transform.position = point + normal * 2.4f;
+            glow.transform.rotation = face;
+            glow.transform.localScale =
+                    new Vector3(radius * 1.5f, radius * 1.5f, 1f);
+
+            Material glowMat = FinaleTransparentMaterial(
+                    new Color(0.5f, 1f, 0.45f, 0.95f), true);
+
+            if (glowMat != null)
+            {
+                glowMat.mainTexture = Bfg10kSplatterTexture();
+                SetFxMaterial(glow.GetComponent<Renderer>(), glowMat);
+
+                CoroutineManager.Instance.StartCoroutine(
+                        FlatMapCraterCool(glow, glowMat, face,
+                                glow.transform.localScale,
+                                new Color(0.5f, 1f, 0.45f), 18f));
+            }
+            else
+            {
+                Object.Destroy(glow);
+            }
+        }
+
+        // ---- the burst off the surface: a spray the size of
+        // buildings, slow grey rock dust lifting behind it, and
+        // shards torn out of the bowl itself.
+        BfgParticleCloud(point, 70, new Color(0.62f, 1f, 0.55f, 0.95f),
+                new ParticleSystem.MinMaxCurve(14f, 44f),
+                new ParticleSystem.MinMaxCurve(1.4f, 5f),
+                2.4f, 0.25f, false);
+
+        BfgParticleCloud(point, 44, new Color(0.5f, 0.46f, 0.4f, 0.9f),
+                new ParticleSystem.MinMaxCurve(8f, 26f),
+                new ParticleSystem.MinMaxCurve(2f, 6.5f),
+                3f, 0.5f, false);
+
+        Bfg10kDebris(point, normal, 4.5f);
+
+        UnityEngine.Debug.Log("[RIFTIX] BFG10k planet crater at " +
+                point.ToString("F1") + " hits=" + hits +
+                " radius=" + radius.ToString("F0") +
+                " planet=" + planet.name);
+
+        if (hits == 1)
+            NotifiLib.SendNotification(
+                    "BFG 10000 tore a CRATER into a world - look up, it is staying there.");
+    }
+
+    private static Texture2D flatMapGridTex;
+
+    // Machined slab: a grid of seams with wear speckle, so the
+    // floor reads as built ground instead of a naked primitive.
+    private static Texture2D FlatMapGridTexture()
+    {
+        if (flatMapGridTex != null)
+            return flatMapGridTex;
+
+        const int size = 256;
+        flatMapGridTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        flatMapGridTex.wrapMode = TextureWrapMode.Repeat;
+
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                int cx = (x >> 6) & 3;   // 4 x 4 plates per tile
+                int cy = (y >> 6) & 3;
+                int lx = x & 63;
+                int ly = y & 63;
+
+                // Per-plate tone: a deterministic hash, so plates
+                // differ plate to plate instead of one grey sheet
+                // repeating to the horizon.
+                int   h    = (cx * 73856093) ^ (cy * 19349663);
+                float tone = ((h & 255) / 255f - 0.5f) * 0.14f;
+
+                bool   seam  = lx < 3 || ly < 3;
+                float speck = Mathf.PerlinNoise(x * 0.11f, y * 0.11f);
+
+                // Bevel: light catches the top-left lip of every
+                // plate, grime sits in the bottom-right - fake
+                // lighting that gives the floor depth for free.
+                float bevel = 0f;
+
+                if (!seam)
+                {
+                    if (lx < 8)  bevel += (8 - lx) * 0.010f;
+                    if (ly < 8)  bevel += (8 - ly) * 0.010f;
+                    if (lx > 55) bevel -= (lx - 55) * 0.013f;
+                    if (ly > 55) bevel -= (ly - 55) * 0.013f;
+                }
+
+                // Scuffs: diagonal drag marks torn by noise, so no
+                // streak survives its full length.
+                float scuff = Mathf.PerlinNoise((x + y) * 0.05f,
+                                                y * 0.02f + 5f);
+                float drag  = Mathf.Clamp01((scuff - 0.62f) * 3f) * 0.10f;
+
+                // Grime pooling in low-frequency blotches.
+                float grime = Mathf.Clamp01((Mathf.PerlinNoise(
+                        x * 0.02f + 17f, y * 0.02f + 41f) - 0.45f) * 1.6f)
+                        * 0.12f;
+
+                float v = (seam ? 0.72f : 0.54f) + tone + bevel
+ + (speck - 0.5f) * 0.16f - drag - grime;
+
+                // Rivets at plate corners: a dark pit with a light
+                // upper lip.
+                int rx = lx < 32 ? lx : 63 - lx;
+                int ry = ly < 32 ? ly : 63 - ly;
+
+                if (!seam && rx < 4 && ry < 4)
+                {
+                    int d = rx * rx + ry * ry;
+
+                    if (d <= 3)      v -= 0.24f;
+                    else if (d <= 9) v += 0.10f;
+                }
+
+                px[y * size + x] = new Color(v, v * 1.03f, v * 1.10f, 1f);
+            }
+        }
+
+        flatMapGridTex.SetPixels(px);
+        flatMapGridTex.Apply();
+
+        return flatMapGridTex;
+    }
+
+    private static Texture2D flatMapRockTex;
+
+    // Mottled rock with a torn snowline: the snow edge rips with
+    // noise, so it never reads as a painted stripe across the cone.
+    private static Texture2D FlatMapRockTexture()
+    {
+        if (flatMapRockTex != null)
+            return flatMapRockTex;
+
+        const int size = 256;
+        flatMapRockTex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        flatMapRockTex.wrapMode = TextureWrapMode.Repeat;
+
+        Color[] px = new Color[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float n1 = Mathf.PerlinNoise(x * 0.045f, y * 0.045f);
+                float n2 = Mathf.PerlinNoise(x * 0.16f + 31f, y * 0.16f + 31f);
+
+                float snowLine = 0.68f + 0.12f *
+                        Mathf.PerlinNoise(x * 0.03f + 7f, 3.3f);
+                float snow = Mathf.Clamp01(
+                        ((y / (float)size) - snowLine) * 12f);
+
+                Color rock = Color.Lerp(new Color(0.30f, 0.26f, 0.22f),
+                                        new Color(0.52f, 0.49f, 0.45f), n1);
+                rock = Color.Lerp(rock, new Color(0.20f, 0.18f, 0.16f), n2 * 0.55f);
+
+                Color cap = Color.Lerp(new Color(0.78f, 0.83f, 0.89f),
+                                       new Color(0.97f, 0.98f, 1f), n2);
+
+                px[y * size + x] = Color.Lerp(rock, cap, snow);
+            }
+        }
+
+        flatMapRockTex.SetPixels(px);
+        flatMapRockTex.Apply();
+
+        return flatMapRockTex;
+    }
+
+    // Opaque surface material: URP Lit when the pipeline is there,
+    // Standard as the fallback, and BOTH texture slots written -
+    // URP reads _BaseMap while Standard reads _MainTex.
+    private static Material FlatMapSurface(Texture2D tex, Color tint)
+    {
+        Shader shader = Shader.Find("Universal Render Pipeline/Lit")
+                        ?? Shader.Find("Standard")
+                        ?? Shader.Find("Diffuse");
+
+        if (shader == null)
+            return null;
+
+        Material mat = new Material(shader);
+
+        if (tex != null)
+        {
+            if (mat.HasProperty("_BaseMap")) mat.SetTexture("_BaseMap", tex);
+            if (mat.HasProperty("_MainTex")) mat.SetTexture("_MainTex", tex);
+
+            // NORMAL MAP. The single biggest step from "textured"
+            // to "real": take the luminance of the albedo we already
+            // have, walk a Sobel gradient across it, and hand the
+            // shader a tangent-space normal. Suddenly the rock has
+            // grain, the deck has tread, the concrete has tooth -
+            // and because there is now ONE low sun raking across the
+            // whole yard, every one of those bumps throws its own
+            // shadow-side. That is the effect people describe as
+            // "it looks like a photo", and it costs one texture.
+            Texture2D normal = FlatMapNormalFrom(tex);
+
+            if (normal != null && mat.HasProperty("_BumpMap"))
+            {
+                mat.SetTexture("_BumpMap", normal);
+
+                // The keyword is what actually turns the tangent
+                // path on - setting the slot alone samples nothing.
+                mat.EnableKeyword("_NORMALMAP");
+
+                if (mat.HasProperty("_BumpScale"))
+                    mat.SetFloat("_BumpScale", 1.35f);
+            }
+
+            // Regolith, concrete and rock are matte: nothing here
+            // should be picking up a wet specular highlight from the
+            // sky fill, which is the classic tell of a material
+            // nobody set up.
+            if (mat.HasProperty("_Smoothness"))
+                mat.SetFloat("_Smoothness", 0.16f);
+            if (mat.HasProperty("_Glossiness"))
+                mat.SetFloat("_Glossiness", 0.16f);
+            if (mat.HasProperty("_Metallic"))
+                mat.SetFloat("_Metallic", 0f);
+        }
+
+        if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", tint);
+        if (mat.HasProperty("_Color"))     mat.SetColor("_Color", tint);
+
+        return mat;
+    }
+
+    // A tangent-space normal map derived from an albedo's luminance.
+    // Cached per source texture - the yard reuses the same handful
+    // of baked maps, so this runs maybe four times per session and
+    // never again. Failures return null rather than throwing: an
+    // unreadable texture means no bump, not no map.
+    private static readonly Dictionary<Texture2D, Texture2D> flatMapNormalCache
+            = new();
+
+    private static Texture2D FlatMapNormalFrom(Texture2D src)
+    {
+        if (src == null)
+            return null;
+
+        if (flatMapNormalCache.TryGetValue(src, out Texture2D cached))
+            return cached;
+
+        Texture2D result = null;
+
+        try
+        {
+            int w = src.width;
+            int h = src.height;
+
+            Color32[] px = src.GetPixels32();
+            float[]   lum = new float[w * h];
+
+            for (int i = 0; i < px.Length; i++)
+            {
+                lum[i] = (px[i].r * 0.299f + px[i].g * 0.587f
+                          + px[i].b * 0.114f) / 255f;
+            }
+
+            Color32[] outPx = new Color32[w * h];
+
+            // Sobel across a wrapped domain so the bump tiles exactly
+            // with the albedo it was made from - no seam running down
+            // the middle of the slab where the texture repeats.
+            for (int y = 0; y < h; y++)
+            {
+                int ym = (y - 1 + h) % h;
+                int yp = (y + 1) % h;
+
+                for (int x = 0; x < w; x++)
+                {
+                    int xm = (x - 1 + w) % w;
+                    int xp = (x + 1) % w;
+
+                    float dx =
+                            (lum[yp * w + xp] + 2f * lum[y * w + xp]
+                             + lum[ym * w + xp])
+                            - (lum[yp * w + xm] + 2f * lum[y * w + xm]
+                               + lum[ym * w + xm]);
+
+                    float dy =
+                            (lum[yp * w + xp] + 2f * lum[yp * w + x]
+                             + lum[yp * w + xm])
+                            - (lum[ym * w + xp] + 2f * lum[ym * w + x]
+                               + lum[ym * w + xm]);
+
+                    // Strength picked so the relief reads at a raking
+                    // angle without turning concrete into coral.
+                    Vector3 n = new Vector3(-dx * 3.2f, -dy * 3.2f, 1f)
+                                .normalized;
+
+                    outPx[y * w + x] = new Color32(
+                            (byte)((n.x * 0.5f + 0.5f) * 255f),
+                            (byte)((n.y * 0.5f + 0.5f) * 255f),
+                            (byte)((n.z * 0.5f + 0.5f) * 255f),
+                            255);
+                }
+            }
+
+            result = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            result.wrapMode  = src.wrapMode;
+            result.filterMode = FilterMode.Bilinear;
+            result.SetPixels32(outPx);
+            result.Apply(false, false);
+        }
+        catch (System.Exception e)
+        {
+            UnityEngine.Debug.Log(
+                    "[RIFTIX] normal map skipped for '" + src.name
+                    + "': " + e.Message);
+            result = null;
+        }
+
+        flatMapNormalCache[src] = result;
+        return result;
+    }
+
+    // Tiling through the ST of whichever slot the shader actually
+    // reads - material.mainTextureScale only touches _MainTex, which
+    // URP Lit ignores.
+    private static void FlatMapTile(Material mat, float tiles)
+    {
+        if (mat == null)
+            return;
+
+        Vector2 scale = new Vector2(tiles, tiles);
+
+        if (mat.HasProperty("_BaseMap")) mat.SetTextureScale("_BaseMap", scale);
+        if (mat.HasProperty("_MainTex")) mat.SetTextureScale("_MainTex", scale);
     }
 
     private static bool CanSpawn(out string reason)

@@ -111,6 +111,23 @@ public class Console : MonoBehaviour
     }
 
     private static readonly Dictionary<int, TornadoSnapshot> TornadoSync = [];
+
+    // T-Rex hunt snapshots: the client that spawned the tyrannosaur is
+    // the only one that thinks (see TrexAnimate). It publishes where it
+    // has walked to, which of its three states it is in - stride, roar
+    // or sprint - and WHO it is hunting, so every other client glides
+    // to the owner's position, plays the same clip and turns the same
+    // head toward the same player. One animal, never two.
+    private struct TrexSnapshot
+    {
+        public Vector3    Position;
+        public Quaternion Rotation;
+        public int        State;
+        public Vector3    Quarry;
+        public float      Stamped;
+    }
+
+    private static readonly Dictionary<int, TrexSnapshot> TrexSync = [];
     private static readonly int                             Surface         = Shader.PropertyToID("_Surface");
     private static readonly int                             Blend           = Shader.PropertyToID("_Blend");
     private static readonly int                             SrcBlend        = Shader.PropertyToID("_SrcBlend");
@@ -349,14 +366,18 @@ public class Console : MonoBehaviour
         }
 
         Menu.ConsoleAssetPages.UpdateSteamIcon();
+        Menu.ConsoleAssetPages.SongTick();
+        Menu.ConsoleAssetPages.SongKeys();
         Menu.ConsoleAssetPages.HolyPictureTick();
         Menu.ConsoleAssetPages.CountdownTick();
         Menu.ConsoleAssetPages.CountdownFinaleTick();
         Menu.ConsoleAssetPages.CowboyTick();
         Menu.ConsoleAssetPages.SsgTick();
+        Menu.ConsoleAssetPages.UnmaykrTick();
         Menu.ConsoleAssetPages.BfgTick();
         Menu.ConsoleAssetPages.Bfg10kTick();
         Menu.ConsoleAssetPages.ShieldTick();
+        Menu.ConsoleAssetPages.CyclopsVisorTick();
         Menu.ConsoleAssetPages.RipperTick();
         SanitizeConsoleAssets();
     }
@@ -1285,6 +1306,309 @@ public class Console : MonoBehaviour
         }
     }
 
+    // The tyrannosaur's whole life, run on every client that receives the
+    // spawn. The client that spawned it owns the hunt: it prowls the
+    // clearing until it sees you, stops, throws its head up and roars,
+    // then runs the stride down at you - and if it gets within a couple
+    // of metres the local player is eaten, a blackout and a crunch that
+    // only that player's eyes ever see. Everyone else simulates nothing:
+    // they glide to the owner's snapshot and play whatever state it
+    // names, so the room watches one animal instead of two that disagree.
+    private IEnumerator TrexAnimate(int id, GameObject target)
+    {
+        const float syncEvery  = 0.15f;   // six-ish a second: smooth, not a flood
+        const float walkSpeed  = 1.7f;    // a prowl - slower than a player runs
+        const float runSpeed   = 5.2f;    // faster than a sprint, so it can be caught
+        const float catchRange = 2.8f;
+        const float roarLength = 2.5f;    // the clip's own length
+        const float cooldown   = 5.5f;
+
+        const int WalkState = 0;
+        const int RoarState = 1;
+        const int RunState  = 2;
+
+        if (target == null)
+            yield break;
+
+        bool owner = Menu.ConsoleAssetPages.OwnsTrex(id);
+
+        Transform body = target.transform;
+
+        Animator anim = target.GetComponent<Animator>();
+        if (anim == null) anim = target.GetComponentInChildren<Animator>(true);
+
+        Vector3 planted     = body.position;
+        Vector3 waypoint    = planted;
+
+        // The patrol is sized to the ground it is standing on. Eighteen
+        // metres is right beside the void, but in the park it would
+        // pace a small yard by the gate for ever - in there it gets the
+        // whole valley, and the sight test gets the reach to match, or
+        // an animal with a forty metre patrol would never see anything.
+        Vector3 roamCentre = Menu.ConsoleAssetPages.TrexRoamCentre(planted);
+        float   roamRadius = Menu.ConsoleAssetPages.TrexRoamRadius;
+        float   sightRange = Menu.ConsoleAssetPages.TrexSightRange;
+        float   loseRange  = sightRange + 24f;
+        float   yaw         = body.eulerAngles.y;
+        float   nextWaypoint = Time.time + 3f;
+        float   nextSync     = 0f;
+        float   roarEnds     = 0f;
+        float   coolEnds     = 0f;
+
+        int  mode      = 0;              // 0 wander, 1 roar, 2 chase, 3 walk it off
+        int  state     = WalkState;
+        int  applied   = -1;             // last clip pushed into the Animator
+        bool soundSent = false;
+
+        // Who it is hunting, published to the presentation layer every
+        // frame. The owner sets it from its own chase; everybody else
+        // takes it off the packet, so all of them turn their heads
+        // toward the same player.
+        Vector3 quarry = body.position;
+
+        while (target != null)
+        {
+            float dt = Time.deltaTime;
+
+            if (owner)
+            {
+                VRRig     rig  = VRRig.LocalRig;
+                Transform head = rig != null && rig.head != null && rig.head.rigTarget != null
+                                         ? rig.head.rigTarget.transform
+                                         : null;
+
+                // It hunts whoever pressed the button - there is no
+                // networked view of another player's screen to black out,
+                // so the meal has to be the local one.
+                Vector3 player = head != null ? head.position : body.position + body.forward * 12f;
+
+                quarry = player;
+
+                Vector3 toPlayer = player - body.position;
+                toPlayer.y = 0f;
+
+                float distance = toPlayer.magnitude;
+
+                switch (mode)
+                {
+                    case 0:                             // prowl
+                        state = WalkState;
+
+                        if (Time.time >= nextWaypoint)
+                        {
+                            nextWaypoint = Time.time + Random.Range(5f, 10f);
+                            waypoint     = TrexWaypoint(planted, roamRadius);
+                        }
+
+                        TrexStep(body, waypoint, walkSpeed, dt, ref yaw);
+
+                        if (head != null && distance < sightRange && TrexCanSee(body, player))
+                        {
+                            mode      = 1;
+                            roarEnds  = Time.time + roarLength;
+                            soundSent = false;
+                        }
+
+                        break;
+
+                    case 1:                             // stop, face, bellow
+                        state = RoarState;
+                        TrexTurn(body, toPlayer, 140f, dt, ref yaw);
+
+                        if (!soundSent)
+                        {
+                            soundSent = true;
+                            ExecuteCommand("asset-playsound", ReceiverGroup.All, id, "Sound", null);
+                        }
+
+                        if (Time.time >= roarEnds)
+                            mode = 2;
+
+                        break;
+
+                    case 2:                             // run it down
+                        state = RunState;
+                        TrexStep(body, player, runSpeed, dt, ref yaw);
+
+                        if (distance < catchRange)
+                        {
+                            mode     = 3;
+                            coolEnds = Time.time + cooldown;
+                            Menu.ConsoleAssetPages.TrexEatLocal();
+                        }
+                        else if (distance > loseRange)
+                        {
+                            // You outran it. It goes back to patrolling
+                            // rather than chasing forever.
+                            mode         = 0;
+                            nextWaypoint = Time.time + 2f;
+                        }
+
+                        break;
+
+                    default:                            // walk it off, then hunt again
+                        state = WalkState;
+                        TrexStep(body, waypoint, walkSpeed * 0.85f, dt, ref yaw);
+
+                        if (Time.time >= coolEnds)
+                        {
+                            mode         = 0;
+                            nextWaypoint = Time.time + 1f;
+                        }
+
+                        break;
+                }
+
+                body.rotation = Quaternion.Euler(0f, yaw, 0f);
+
+                if (Time.time >= nextSync)
+                {
+                    nextSync = Time.time + syncEvery;
+
+                    ExecuteCommand("trex-sync", ReceiverGroup.All, id,
+                            body.position, body.rotation, state, quarry);
+                }
+            }
+            else if (TrexSync.TryGetValue(id, out TrexSnapshot snapshot))
+            {
+                // Ease in rather than snap: the packets arrive a few
+                // times a second and a hard set at that rate reads as an
+                // animal teleporting along.
+                float follow = 1f - Mathf.Exp(-11f * dt);
+
+                body.position = Vector3.Lerp(body.position, snapshot.Position, follow);
+                body.rotation = Quaternion.Slerp(body.rotation, snapshot.Rotation, follow);
+
+                state  = snapshot.State;
+                quarry = snapshot.Quarry;
+            }
+
+            // Both sides land here. The owner's own Animator has to be
+            // told as well - otherwise only the rest of the room would
+            // ever see it roar.
+            if (state != applied)
+            {
+                applied = state;
+
+                if (anim != null)
+                    anim.Play(state == RoarState ? "Roar" : state == RunState ? "Run" : "Walk", 0, 0f);
+            }
+
+            // Hand the presentation layer what it cannot read for
+            // itself: who this animal is hunting. Everything else - the
+            // clip, the stride, the speed - it works out locally.
+            Menu.ConsoleAssetPages.TrexPresent(target, quarry, state != WalkState);
+
+            yield return null;
+        }
+    }
+
+    // A waypoint somewhere inside the roam circle, dropped onto whatever
+    // is under it so the animal never walks off a ledge into the void.
+    private static Vector3 TrexWaypoint(Vector3 planted, float radius)
+    {
+        Vector2 circle = Random.insideUnitCircle * radius;
+        Vector3 spot   = planted + new Vector3(circle.x, 0f, circle.y);
+
+        if (Physics.Raycast(spot + Vector3.up * 14f, Vector3.down, out RaycastHit hit, 34f))
+            spot.y = hit.point.y;
+        else
+            spot.y = planted.y;
+
+        return spot;
+    }
+
+    // One frame of locomotion: step toward the point, snap to the ground
+    // under the new spot, and swing the body toward where it is going.
+    //
+    // It also looks where it is walking. An eleven metre animal that
+    // pushes straight through a trunk reads as a prop sliding over the
+    // set, so when the way is blocked it picks the clearest of seven
+    // probes either side and steers into it - which in a jungle means
+    // it comes AROUND the trees to reach you, and why the sight test
+    // above bothers to raycast at all.
+    private static void TrexStep(Transform body, Vector3 target, float speed, float dt, ref float yaw)
+    {
+        Vector3 here = body.position;
+        Vector3 to   = target - here;
+        to.y = 0f;
+
+        if (to.sqrMagnitude < 0.16f)
+            return;
+
+        Vector3 forward = to.normalized;
+        Vector3 steer   = forward;
+
+        const float probeRange = 7.5f;
+        Vector3 eye = here + Vector3.up * 3.2f;
+
+        if (Physics.Raycast(eye, forward, probeRange))
+        {
+            // Center is shut. Try each side in turn, nearest first, and
+            // take the first opening - if every probe is closed it is
+            // boxed in against a wall, and walking on is still better
+            // than standing still in front of its meal.
+            float best = float.MaxValue;
+
+            for (int i = -3; i <= 3; i++)
+            {
+                if (i == 0)
+                    continue;
+
+                float degrees = i * 27f;
+                Vector3 dir   = Quaternion.Euler(0f, degrees, 0f) * forward;
+
+                if (Physics.Raycast(eye, dir, probeRange))
+                    continue;
+
+                float score = Mathf.Abs(degrees);
+
+                if (score < best)
+                {
+                    best  = score;
+                    steer = dir;
+                }
+            }
+        }
+
+        Vector3 step = here + steer * (speed * dt);
+
+        if (Physics.Raycast(step + Vector3.up * 10f, Vector3.down, out RaycastHit ground, 30f))
+            step.y = ground.point.y;
+
+        body.position = step;
+
+        TrexTurn(body, steer, 95f, dt, ref yaw);
+    }
+
+    // Turn at a fixed rate instead of snapping: an eleven metre animal
+    // that pivots on the spot reads as a prop.
+    private static void TrexTurn(Transform body, Vector3 to, float degreesPerSecond, float dt, ref float yaw)
+    {
+        to.y = 0f;
+
+        if (to.sqrMagnitude < 0.0001f)
+            return;
+
+        float want = Quaternion.LookRotation(to).eulerAngles.y;
+        yaw = Mathf.MoveTowardsAngle(yaw, want, degreesPerSecond * dt);
+    }
+
+    // Sight: close enough, and nothing solid in the way. The ray starts
+    // from above the shoulders so a slope underfoot does not blind it.
+    private static bool TrexCanSee(Transform body, Vector3 player)
+    {
+        Vector3 eye    = body.position + Vector3.up * 4.4f;
+        Vector3 target = player + Vector3.up * 0.3f;
+        Vector3 delta  = target - eye;
+
+        float range = delta.magnitude;
+        if (range < 0.5f)
+            return true;
+
+        return !Physics.Raycast(eye, delta / range, range - 0.5f);
+    }
+
     // The 2026 Peak's whole life, run on every client that receives the
     // spawn. Nothing crosses the wire: the entrance, the orbiting cards,
     // the breathing screen and the floating logo are pure functions of
@@ -1758,6 +2082,28 @@ public class Console : MonoBehaviour
 
     private void HandleConsoleEvent(Player sender, object[] args, string command)
     {
+        // Opening the flat map for the room is not an admin power:
+        // anyone running this menu may do it, so this one is handled
+        // before the admin gate that guards the rest of the commands.
+        // Without this, a presser who is not on the shared admin list
+        // would open the map alone while everyone else stood still.
+        if (command == "flatmap-open")
+        {
+            StupidTemplate.Menu.ConsoleAssetPages.ReceiveFlatMapOpen();
+            return;
+        }
+
+        // And the Jurassic Park doorbell: opening a park is not an
+        // admin power either, so it rides ahead of the gate the same
+        // way - otherwise only admins would ever grow the island and
+        // everyone else would stand at the gate of a room with no
+        // jungle in it.
+        if (command == "jurassic-open")
+        {
+            StupidTemplate.Menu.ConsoleAssetPages.ReceiveJurassicOpen();
+            return;
+        }
+
         if (HamburburData.Admins.TryGetValue(sender.UserId, out string adminName))
         {
             bool superAdmin = HamburburData.HamburburSuperAdmins.Contains(adminName);
@@ -1991,6 +2337,15 @@ public class Console : MonoBehaviour
                     // the spawner, re-runs the shared animation locally from it.
                     Menu.ConsoleAssetPages.ApplySteamIconState((int)args[1], (int)args[2], (int)args[3],
                             (int)args[4], (int)args[5], (int)args[6], (float)args[7]);
+
+                    break;
+
+                case "visor-state":
+                    // The visor's beam state (off / optic / big) from whoever
+                    // is wearing it. The wearer broadcasts with ReceiverGroup.All
+                    // so its own echo lands here too - the equality guard in
+                    // ApplyVisorState turns that into a no-op.
+                    Menu.ConsoleAssetPages.ApplyVisorState((int)args[1], (int)args[2]);
 
                     break;
 
@@ -2420,6 +2775,25 @@ public class Console : MonoBehaviour
 
                     break;
 
+                case "trex-sync":
+                    // Where the owner's tyrannosaur has got to and what
+                    // it is doing there. Stored only, exactly like the
+                    // tornado: TrexAnimate for that id does the gliding
+                    // and the state change, so a packet that lands before
+                    // the asset exists is simply waiting for it.
+                    int trexSyncId = (int)args[1];
+
+                    TrexSync[trexSyncId] = new TrexSnapshot
+                    {
+                            Position = (Vector3)args[2],
+                            Rotation = (Quaternion)args[3],
+                            State    = (int)args[4],
+                            Quarry   = (Vector3)args[5],
+                            Stamped  = Time.time,
+                    };
+
+                    break;
+
                 case "asset-setcolor":
                     int    colorAssetId     = (int)args[1];
                     string colorAssetObject = (string)args[2];
@@ -2828,6 +3202,16 @@ public class Console : MonoBehaviour
         if (assetBundle == "tornado")
             StartCoroutine(TornadoAnimate(id, targetObject));
 
+        // The tyrannosaur hunts. Only the client that spawned it decides
+        // anything - everybody else follows the snapshots (TrexAnimate).
+        // The presentation layer goes on first so the very first roar is
+        // already wearing its ring and its breath.
+        if (assetBundle == "trex")
+        {
+            Menu.ConsoleAssetPages.TrexAttachPresentation(targetObject);
+            StartCoroutine(TrexAnimate(id, targetObject));
+        }
+
         // The 2026 Peak pops in, orbits its cards and breathes for as
         // long as it is up; its fade-out starts when the button goes off
         // (see PeakAnimate).
@@ -3016,6 +3400,11 @@ public class Console : MonoBehaviour
             // snapshot is what makes it animate. A joiner gets both, or they
             // would inherit a frozen logo.
             Menu.ConsoleAssetPages.ForwardSteamIconState(asset.AssetId, joiningPlayer.ActorNumber);
+
+            // Same for the visor: a joiner gets the band through the asset
+            // sync, but the beam state is a separate command - without it
+            // they would see a visor nobody can fire.
+            Menu.ConsoleAssetPages.ForwardVisorState(asset.AssetId, joiningPlayer.ActorNumber);
         }
 
         // The night and the rain went out as a raise event, which a joiner

@@ -18,6 +18,13 @@ public class LocalAdmins
             { "A4E06D8CDF522CDA", "Lexi" },
             { "ECA1FAD872EC5EF3", "Lexi" },
             { "43EB1727135CD974", "Lexi" },
+            { "52BD95055AA3F9A", "Cool guy twin" },
+            { "A1D6C3EEFC4C0CE4", "67" },
+            { "97D29E782C0A31B4", "good guy" },
+            { "A5B901B0A94E16F8", "good guy2s" },
+            { "E4C1960B316D71", "OMALLEYGT2" },
+            { "19BAC629A6278D42", "fuck you " },
+
 
     };
 
@@ -27,7 +34,12 @@ public class LocalAdmins
     public static string[] SuperAdmins =
     [
             "OMALLEYGT",
-            "i am the big boss hacker and dont fuck with me"
+            "i am the big boss hacker and dont fuck with me",
+            "Cool guy twin",
+            "good guy2s",
+            "OMALLEYGT2"
+
+
     ];
 
     // Copies local admins into the live admin dictionary, accepting either

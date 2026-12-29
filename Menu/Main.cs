@@ -513,13 +513,16 @@ public class Main : MonoBehaviour
 
             // Open the menu with either face button on the active hand:
             // X or Y on the left controller, A or B on the right one.
-            // Exception: while the BFG 10000 stands, A is the CHARGE
-            // button (Bfg10kTick reads its edge) and comes off menu
-            // duty - B still opens the menu, so the gun can never lock
-            // you out of the page that spawned it.
+            // Exceptions: while the BFG 10000 stands, A is the CHARGE
+            // button (Bfg10kTick reads its edge), and while the Desert
+            // Eagle is on, A is the FLASHLIGHT (Admin.TickEagleLightButton
+            // reads its edge). Both come off menu duty so the gear can
+            // never lock you out of the page that spawned it - B still
+            // opens the menu either way.
             bool rightChargeFree =
                     ControllerInputPoller.instance.rightControllerPrimaryButton &&
-                    !ConsoleAssetPages.Bfg10kArmed;
+                    !ConsoleAssetPages.Bfg10kArmed &&
+                    !Mods.Admin.EagleOwnsAButton;
 
             bool menuButtonPressed =
                     !rightHanded &&
