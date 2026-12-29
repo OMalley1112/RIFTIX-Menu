@@ -67,6 +67,7 @@ public abstract partial class ConsoleAssetPages
     // Hand to temple: generous, because in VR you are feeling for the
     // side of your own head with a controller, not aiming at it.
     private const float VisorReach     = 0.17f;
+    private const float VisorGrabReach = 0.30f;
     private const float VisorHoldSec   = 0.12f;
 
     private const float VisorRangeOptic = 90f;
@@ -353,10 +354,16 @@ public abstract partial class ConsoleAssetPages
 
         if (gripEdge)
         {
-            // Grab from anything that is firing and it stops; grab from
-            // cold and it goes straight to the big beam - which is the
-            // sequence: touch, grab, grab.
-            VisorSetState(state == VisorMega ? VisorOff : VisorMega);
+            // A grip on its own is not a grab: grips are how you climb,
+            // catch and carry things, so firing on every squeeze would
+            // set your face off every time you pulled yourself up a
+            // wall. The hand has to be UP AT THE VISOR - which is what
+            // "grabbing it" means anyway - and only then does it
+            // escalate: grab from anything that is firing and it stops;
+            // grab from cold and it goes straight to the big beam. The
+            // sequence is touch, grab, grab.
+            if (VisorHandAtHead())
+                VisorSetState(state == VisorMega ? VisorOff : VisorMega);
 
             return;
         }
@@ -379,7 +386,14 @@ public abstract partial class ConsoleAssetPages
         }
     }
 
-    private static bool VisorHandAtTemple()
+    private static bool VisorHandAtTemple() => VisorHandNear(VisorReach);
+
+    // Grab range: wider than the touch, because grabbing the band is
+    // the coarser gesture - you are closing your hand ON it, not
+    // grazing it.
+    private static bool VisorHandAtHead() => VisorHandNear(VisorGrabReach);
+
+    private static bool VisorHandNear(float reach)
     {
         VisorRig rig = visorAssetId >= 0 && visorRigs.TryGetValue(visorAssetId, out VisorRig found)
                 ? found
@@ -401,7 +415,7 @@ public abstract partial class ConsoleAssetPages
         if (tagger == null)
             return false;
 
-        float reachSquared = VisorReach * VisorReach;
+        float reachSquared = reach * reach;
 
         if (tagger.leftHandTransform != null &&
             (tagger.leftHandTransform.position - left).sqrMagnitude <= reachSquared)
